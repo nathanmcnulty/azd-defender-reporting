@@ -21,3 +21,14 @@ contracts a future adapter must preserve.
 - Function App publish now uses the upstream package contract and Flex Consumption OneDeploy semantics.
 - Automation publish now uses the upstream runbook build contract, uploads templates, publishes `Invoke-DashboardPipeline`, and maintains the daily schedule.
 - Hosted web publish now validates the blob-backed Container App host, configures Entra Easy Auth by default, applies security-group restriction when `HOSTED_AUTH_SECURITY_GROUP` / `-SecurityGroup` is supplied, and otherwise allows any authenticated user in the tenant. The explicit auth opt-out through `-SkipAuthSetup` / `SKIP_HOSTED_AUTH_SETUP=true` skips auth management and does not remove existing Easy Auth configuration.
+
+## Permission evidence
+
+The [permission manifest](../azd-permissions.json) records the Azure role
+assignments declared by the wrapper templates. Defaults in the manifest follow
+the Bicep parameters. The optional deployer assignment applies when a principal
+ID is supplied, including when the deployment hook resolves one.
+
+The inventory is partial. It covers assignments to the Function, Automation,
+Container App and deployer identities. Provisioning authority, hosted
+authentication, upstream reporting permissions and cleanup need separate review.
