@@ -1,0 +1,4 @@
+# Keep permission evidence hashes consistent across checkouts.
+infra/main.bicep text eol=lf
+infra/modules/role-assignments.bicep text eol=lf
+infra/modules/compute-functionapp.bicep text eol=lf
