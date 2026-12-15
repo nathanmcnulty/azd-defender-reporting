@@ -22,6 +22,10 @@ Automation runtime itself. Archived bytes and their integrity locks must be
 updated together through the [upstream contract review](upstream-integration.md#updating-the-lock).
 Package evidence does not establish live execution on the selected runtime.
 
+The [October runtime migration record](runtime-migration-validation-2026-10-31.md)
+documents upstream synthetic executions on both hosted runtimes and identifies
+the exact historical revision and limits of that evidence.
+
 ## Offline baseline evidence
 
 The 2026-10-18 Windows retest used PowerShell 7.6.6, .NET 10.0.12 and Pester
