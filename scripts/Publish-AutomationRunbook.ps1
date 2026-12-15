@@ -24,6 +24,111 @@ $runbookName = 'Invoke-DashboardPipeline'
 $dailyScheduleName = 'DashboardPipeline-Daily'
 $legacyWeeklyScheduleName = 'DashboardPipeline-Every7Days'
 
+function Assert-AutomationRunbookParameterContract {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Management.Automation.Language.ScriptBlockAst]$RunbookAst,
+        [Parameter(Mandatory)]
+        [string]$UpstreamCommit,
+        [Parameter(Mandatory)]
+        [string]$RunbookSha256,
+        [switch]$BuildOnly
+    )
+
+    # v2026.12.13 was qualified offline with its two new defaults enabled.
+    # It is not approved for publication; unknown commits still use the pinned contract.
+    $reviewedCandidate = $UpstreamCommit -ceq '177c8647e20dd9aec039dcdcf0e973a5926e015c'
+    if ($reviewedCandidate) {
+        if ($RunbookSha256 -cne 'f04c69c31f1bd08686b565d2dc6b8e204accac959741d5a0e8bad35a98ca0d9b') {
+            throw 'Generated runbook does not match the reviewed v2026.12.13 artifact SHA-256.'
+        }
+        if (-not $BuildOnly) {
+            throw 'The reviewed v2026.12.13 Automation contract is build-only pending native schedule qualification.'
+        }
+    }
+
+    $types = [ordered]@{
+        StorageAccountName = [string]
+        DashboardDeliveryMode = [string]
+        IncludeAdvancedHunting = [bool]
+        UseExistingExportsOnly = [bool]
+        UseDirectMergeDeviceLookup = [bool]
+        UseBoundedPublicationMetadataReader = [bool]
+        Export = [string]
+    }
+    $booleanDefaults = @{
+        IncludeAdvancedHunting = 'true'
+        UseExistingExportsOnly = 'false'
+        UseDirectMergeDeviceLookup = 'false'
+        UseBoundedPublicationMetadataReader = if ($reviewedCandidate) { 'true' } else { 'false' }
+    }
+    $allowedValues = @{
+        DashboardDeliveryMode = @('SelfContained', 'Hosted', 'Dual')
+        Export = if ($reviewedCandidate) { @('BlobStorage') } else { @('BlobStorage', 'SharePoint', 'StaticWebApp') }
+    }
+    if ($reviewedCandidate) {
+        $types.UseCompiledNormalization = [bool]
+        $booleanDefaults.UseCompiledNormalization = 'true'
+    }
+
+    if ($null -eq $RunbookAst.ParamBlock) { throw 'Generated runbook is missing its parameter block.' }
+    if ($null -ne $RunbookAst.DynamicParamBlock) { throw 'Generated runbook declares unexpected dynamic parameters.' }
+    $actualParameters = @($RunbookAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    if (($types.Count -ne $actualParameters.Count) -or
+        @(Compare-Object -ReferenceObject @($types.Keys) -DifferenceObject $actualParameters -CaseSensitive).Count -gt 0) {
+        throw "Generated runbook parameter contract mismatch. Expected: $($types.Keys -join ', '). Actual: $($actualParameters -join ', ')."
+    }
+    foreach ($parameter in $RunbookAst.ParamBlock.Parameters) {
+        $name = $parameter.Name.VariablePath.UserPath
+        $attributes = @($parameter.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.AttributeAst] })
+        $typeConstraints = @($parameter.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.TypeConstraintAst] })
+        if ($typeConstraints.Count -ne 1 -or $parameter.StaticType -ne $types[$name] -or @($attributes | Where-Object { $_.TypeName.Name -notin @('Parameter', 'ValidateSet') }).Count -gt 0) {
+            throw "Generated runbook parameter '$name' has an unexpected type or attribute."
+        }
+
+        $binding = @($attributes | Where-Object { $_.TypeName.Name -eq 'Parameter' })
+        if ($binding.Count -gt 1 -or ($binding.Count -eq 1 -and (
+                $binding[0].PositionalArguments.Count -ne 0 -or
+                @($binding[0].NamedArguments | Where-Object {
+                    $_.ArgumentName -ne 'Mandatory' -or
+                    $_.Argument -isnot [System.Management.Automation.Language.VariableExpressionAst] -or
+                    $_.Argument.VariablePath.UserPath -ne 'false'
+                }).Count -gt 0))) {
+            throw "Generated runbook parameter '$name' has unexpected binding requirements."
+        }
+
+        if ($booleanDefaults.ContainsKey($name)) {
+            if ($parameter.DefaultValue -isnot [System.Management.Automation.Language.VariableExpressionAst] -or
+                $parameter.DefaultValue.VariablePath.UserPath -ne $booleanDefaults[$name]) {
+                throw "Generated runbook parameter '$name' has an unexpected Boolean default."
+            }
+        }
+        elseif ($name -eq 'Export') {
+            if ($parameter.DefaultValue -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                $parameter.DefaultValue.Value -cne 'BlobStorage') {
+                throw "Generated runbook parameter 'Export' has an unexpected default."
+            }
+        }
+        elseif ($null -ne $parameter.DefaultValue) {
+            throw "Generated runbook parameter '$name' has an unexpected default."
+        }
+
+        $sets = @($attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' })
+        if ($allowedValues.ContainsKey($name)) {
+            if ($sets.Count -ne 1 -or $sets[0].NamedArguments.Count -ne 0 -or
+                @($sets[0].PositionalArguments | Where-Object { $_ -isnot [System.Management.Automation.Language.StringConstantExpressionAst] }).Count -gt 0 -or
+                @(Compare-Object -ReferenceObject @($allowedValues[$name]) -DifferenceObject @($sets[0].PositionalArguments.Value) -CaseSensitive).Count -gt 0) {
+                throw "Generated runbook parameter '$name' has an unexpected allowed value set."
+            }
+        }
+        elseif ($sets.Count -ne 0) {
+            throw "Generated runbook parameter '$name' has an unexpected allowed value set."
+        }
+    }
+    return $actualParameters
+}
+
 function Get-ErrorMessageText {
     [CmdletBinding()]
     param(
@@ -255,14 +360,10 @@ if ($parseErrors.Count -gt 0) {
     throw "Generated runbook failed PowerShell parsing: $($parseErrors[0].Message)"
 }
 
-$requiredParameters = @('StorageAccountName', 'DashboardDeliveryMode', 'IncludeAdvancedHunting', 'UseExistingExportsOnly', 'UseDirectMergeDeviceLookup', 'UseBoundedPublicationMetadataReader', 'Export')
-$actualParameters = @($runbookAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
-if (@(Compare-Object -ReferenceObject $requiredParameters -DifferenceObject $actualParameters).Count -gt 0) {
-    throw "Generated runbook parameter contract mismatch. Expected: $($requiredParameters -join ', '). Actual: $($actualParameters -join ', ')."
-}
-
 $runbookFile = Get-Item -LiteralPath $runbookScriptPath
 $runbookSha256 = (Get-FileHash -LiteralPath $runbookScriptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$actualParameters = @(Assert-AutomationRunbookParameterContract -RunbookAst $runbookAst `
+    -UpstreamCommit $upstreamRepo.Commit -RunbookSha256 $runbookSha256 -BuildOnly:$BuildOnly)
 $manifestDirectory = Join-Path (Split-Path -Path $PSScriptRoot -Parent) '.local\artifacts\automation-runbook'
 New-Item -Path $manifestDirectory -ItemType Directory -Force | Out-Null
 $manifestPath = Join-Path $manifestDirectory 'Invoke-DashboardPipeline.ps1.manifest.json'
