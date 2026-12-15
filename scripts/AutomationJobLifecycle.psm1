@@ -81,7 +81,8 @@ function Invoke-ValidationJobLifecycle {
         if ($ReconcileOnly) {
             $oldFile = Get-Item -LiteralPath $receiptFullPath
             if ($oldFile.Length -gt 1MB -or ($oldFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid existing receipt.' }
-            $receipt = Get-Content -LiteralPath $receiptFullPath -Raw | ConvertFrom-Json -AsHashtable -Depth 20
+            # Keep persisted timestamps as written until the offset-aware deadline parse.
+            $receipt = Get-Content -LiteralPath $receiptFullPath -Raw | ConvertFrom-Json -AsHashtable -Depth 20 -DateKind String
             if ($receipt.schemaVersion -ne 2 -or $receipt.bindingSha256 -cne $bindingHash -or ($receipt.binding | ConvertTo-Json -Depth 10 -Compress) -cne $bindingText) { throw 'Receipt does not match the approved operation.' }
         } else {
             $startedAt = [DateTimeOffset]::UtcNow
@@ -145,7 +146,7 @@ function Invoke-ValidationJobLifecycle {
         if (($originalDeadline - $originalStart).TotalSeconds -ne $TimeoutSeconds) { throw 'Receipt execution deadline does not match its policy.' }
         # Persisted UTC bounds recovery across processes; use a monotonic clock
         # for the remaining portion during this invocation, never a fresh window.
-        $remainingExecution = [math]::Max(0, [math]::Min($TimeoutSeconds, ($originalDeadline - [DateTimeOffset]::UtcNow).TotalSeconds))
+        $remainingExecution = [math]::Max(0.0, [math]::Min([double]$TimeoutSeconds, ($originalDeadline - [DateTimeOffset]::UtcNow).TotalSeconds))
         $deadline = (Get-Time) + $remainingExecution
         $bindingViolation = $false
         try {
@@ -192,7 +193,7 @@ function Invoke-ValidationJobLifecycle {
                     $errors++; Save-Event 'read-error'
                     if ($errors -ge $MaxReadErrors) { $receipt.outcome='read-budget-exhausted'; break }
                 }
-                & $Sleep ([math]::Max(0, [math]::Min($PollSeconds, $deadline - (Get-Time)))) | Out-Null
+                & $Sleep ([math]::Max(0.0, [math]::Min([double]$PollSeconds, $deadline - (Get-Time)))) | Out-Null
             }
             if (-not $receipt.quiescenceConfirmed -and $receipt.outcome -eq 'intent-recorded') { $receipt.outcome='poll-budget-exhausted' }
         } catch [TimeoutException] {
@@ -238,7 +239,7 @@ function Invoke-ValidationJobLifecycle {
                         }
                     } catch [IO.InvalidDataException] { Save-Event 'stop-binding-violation'; break }
                     catch { Save-Event 'stop-read-error' }
-                    & $Sleep ([math]::Max(0, [math]::Min($PollSeconds, $stopDeadline - (Get-Time)))) | Out-Null
+                    & $Sleep ([math]::Max(0.0, [math]::Min([double]$PollSeconds, $stopDeadline - (Get-Time)))) | Out-Null
                 }
                 }
             } catch { Save-Event 'stop-guard-or-operation-error' }

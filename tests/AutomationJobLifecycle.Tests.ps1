@@ -215,6 +215,60 @@ Describe 'Exact-job single-submit lifecycle' {
         { Invoke-ValidationJobLifecycle @script:arguments -ReconcileOnly } | Should -Throw '*match*'
         $script:sim.Calls.Count | Should -Be $count
     }
+    It 'honors the final fractional second when the resumed job is <Status>' -ForEach @(
+        @{ Status = 'Completed' }
+        @{ Status = 'Running' }
+    ) {
+        $null = Invoke-ValidationJobLifecycle @script:arguments
+        $saved = Get-Content -LiteralPath $script:receipt -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+        $wholeSecond = [DateTimeOffset]::FromUnixTimeSeconds([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 1)
+        $fractionalDeadline = $wholeSecond.AddMilliseconds(900)
+        $saved.createdAtUtc = $fractionalDeadline.AddSeconds(-$script:arguments.TimeoutSeconds).ToString('o')
+        $saved.executionDeadlineUtc = $fractionalDeadline.ToString('o')
+        $saved.events[0].atUtc = $saved.createdAtUtc
+        $saved | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $script:receipt
+
+        $sim = $script:sim
+        $sim.Calls.Clear()
+        $sim.Reads = 0
+        $sim.Status = $Status
+        $observation = @{ GuardCalls = 0; Deadline = $null; StopTime = $null }
+        $script:arguments.Guard = {
+            param($budget)
+            if (++$observation.GuardCalls -eq 1) {
+                $now = [DateTimeOffset]::UtcNow
+                $observation.Deadline = $sim.Time + ($fractionalDeadline - $now).TotalSeconds
+                # Cross the truncated deadline while the persisted deadline is still ahead.
+                $sim.Time += [Math]::Max(0.0, ($wholeSecond - $now).TotalSeconds + 0.4)
+            }
+            return $true
+        }.GetNewClosure()
+        $request = $script:arguments.Request
+        $script:arguments.Request = {
+            param($method, $uri, $body, $budget)
+            if ($method -eq 'POST') { $observation.StopTime = $sim.Time }
+            & $request $method $uri $body $budget
+        }.GetNewClosure()
+
+        $result = Invoke-ValidationJobLifecycle @script:arguments -ReconcileOnly
+        $result.quiescenceConfirmed | Should -BeTrue
+        if ($Status -eq 'Completed') {
+            $result.outcome | Should -BeExactly 'execution-completed'
+            $result.stopAttempted | Should -BeFalse
+            $result.terminalStatus | Should -BeExactly 'Completed'
+            ($sim.Calls.method -join ',') | Should -BeExactly 'GET'
+        }
+        else {
+            $result.stopAttempted | Should -BeTrue
+            $observation.StopTime | Should -BeGreaterOrEqual $observation.Deadline
+            $result.terminalStatus | Should -BeExactly 'Stopped'
+        }
+        $after = Get-Content -LiteralPath $script:receipt -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+        $after.createdAtUtc | Should -BeExactly $saved.createdAtUtc
+        $after.executionDeadlineUtc | Should -BeExactly $saved.executionDeadlineUtc
+        $after.events[0].atUtc | Should -BeExactly $saved.events[0].atUtc
+    }
+
     It 'does not restart an expired original execution window when resuming' {
         $first=Invoke-ValidationJobLifecycle @script:arguments
         $saved=Get-Content -LiteralPath $script:receipt -Raw | ConvertFrom-Json
