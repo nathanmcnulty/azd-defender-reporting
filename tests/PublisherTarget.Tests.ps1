@@ -415,6 +415,29 @@ param([string]`$RepositoryUrl, [string]`$Ref, [string]`$RepositoryPath)
         @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
     }
 
+    It 'rejects <Kind> before any persistent default write' -ForEach @(
+        @{ Kind = 'duplicate literal JSON names'; Value = '{"COMPUTE_KIND":"functionapp","COMPUTE_KIND":"automation"}' }
+        @{ Kind = 'duplicate escaped JSON names'; Value = '{"COMPUTE_KIND":"functionapp","COMPUTE_\u004bIND":"automation"}' }
+        @{ Kind = 'duplicate case variant JSON names'; Value = '{"COMPUTE_KIND":"functionapp","compute_kind":"automation"}' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/values" -Value $Value
+        { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Out-Null } |
+            Should -Throw '*invalid environment entries*'
+        $env:COMPUTE_KIND | Should -BeNullOrEmpty
+        @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+
+    It 'preserves ISO-formatted JSON strings as environment text' {
+        $global:pub.UseNativeAzd = $true
+        $timestamp = '2026-12-15T10:30:00Z'
+        Set-Content "$azdFixture/values" -Value ('{"PROOF_TIMESTAMP":"' + $timestamp + '"}')
+        . "$root/scripts/Common-AzurePublish.ps1"
+        (Get-AzdEnvironmentValues -RequireSuccessfulRead)['PROOF_TIMESTAMP'] | Should -BeExactly $timestamp
+        @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+
     It 'rejects structured stderr alone without writing any defaults' {
         $global:pub.UseNativeAzd = $true
         $env:COMPUTE_KIND = $null
