@@ -90,6 +90,8 @@ See [docs/upstream-integration.md](docs/upstream-integration.md) for the exact b
 
    ```powershell
    azd env new dev
+   azd env set AZURE_SUBSCRIPTION_ID <subscription-guid>
+   azd env set AZURE_TENANT_ID <tenant-guid>
    ```
 
 3. Optional: override the defaults.
@@ -101,7 +103,7 @@ See [docs/upstream-integration.md](docs/upstream-integration.md) for the exact b
    azd env set HOSTED_AUTH_SECURITY_GROUP "Dashboard Viewers"  # optional; omit for tenant-wide authenticated-user access
    ```
 
-4. Validate, provision, publish, and optionally smoke test through the unified entrypoint.
+4. Validate, provision, publish, and optionally smoke test through the unified entrypoint. The selected azd environment must match the explicit subscription and tenant before provisioning.
 
    ```powershell
    .\scripts\Deploy.ps1 -ResourceGroupName <rg>

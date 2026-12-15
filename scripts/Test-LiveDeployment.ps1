@@ -2,6 +2,8 @@
 
 [CmdletBinding()]
 param(
+    [string]$SubscriptionId,
+    [string]$TenantId,
     [Parameter(Mandatory = $true)]
     [string]$ResourceGroupName,
     [string]$StorageAccountName,
@@ -16,6 +18,28 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'Common-AzurePublish.ps1')
 
+Initialize-PublishTarget -SubscriptionId $SubscriptionId -TenantId $TenantId
+
+function Get-VerifiedSmokeContainerAppUri {
+    param([string]$Name)
+
+    $containerApp = Get-AzCliJson -Arguments @(
+        'resource', 'show',
+        '--resource-group', $ResourceGroupName,
+        '--resource-type', 'Microsoft.App/containerApps',
+        '--name', $Name,
+        '--query', '{id:id,fqdn:properties.configuration.ingress.fqdn}',
+        '--output', 'json'
+    )
+    Assert-PublishResourceId -Resource $containerApp -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.App/containerApps' -Name $Name
+    $fqdn = $containerApp.PSObject.Properties['fqdn']?.Value
+    $expectedHost = '\A' + [regex]::Escape($Name) + '(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.azurecontainerapps\.io\z'
+    if ($fqdn -isnot [string] -or $fqdn -notmatch $expectedHost -or $fqdn.Length -gt 253) {
+        throw 'Container App ingress does not match the approved public-cloud endpoint.'
+    }
+    return "https://$fqdn"
+}
+
 function Test-DashboardBlob {
     [CmdletBinding()]
     param(
@@ -25,15 +49,17 @@ function Test-DashboardBlob {
         [string]$BlobName
     )
 
-    $blob = Get-AzCliJson -Arguments @(
-        'storage', 'blob', 'show',
-        '--account-name', $AccountName,
-        '--container-name', 'dashboards',
-        '--name', $BlobName,
-        '--auth-mode', 'login',
-        '--output', 'json'
-    )
-    return ($null -ne $blob -and [int64]$blob.properties.contentLength -gt 0)
+    Assert-PublishStorage -StorageAccountName $AccountName -ResourceGroupName $ResourceGroupName
+    $blobPath = (@($BlobName -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/')
+    $uri = "https://$AccountName.blob.core.windows.net/dashboards/$blobPath"
+    $headers = @{
+        Authorization = 'Bearer {0}' -f (Get-AzAccessToken -Url $uri)
+        'x-ms-version' = '2023-11-03'
+        'x-ms-date' = [datetime]::UtcNow.ToString('R')
+    }
+    Assert-PublishTarget
+    $response = Invoke-WebRequest -Method Head -Uri $uri -Headers $headers -MaximumRedirection 0 -TimeoutSec 120
+    return ([int64]($response.Headers['Content-Length'] | Select-Object -First 1) -gt 0)
 }
 
 function Wait-ForDashboardBlob {
@@ -68,6 +94,16 @@ if (-not (Get-Command -Name 'az' -ErrorAction SilentlyContinue)) {
 $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
 $assetContract = Get-HostedAssetsContract
 $resolvedStorageAccountName = Resolve-StorageAccountName -ResourceGroupName $ResourceGroupName -RequestedStorageAccountName $StorageAccountName
+Assert-PublishStorage -StorageAccountName $resolvedStorageAccountName -ResourceGroupName $ResourceGroupName
+if ($mode.RequiresHostedSurface) {
+    $resolvedContainerAppName = if ([string]::IsNullOrWhiteSpace($ContainerAppName)) {
+        Resolve-SingleResourceNameInGroup -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.App/containerApps' -FriendlyName 'Container App'
+    }
+    else {
+        $ContainerAppName
+    }
+    Get-VerifiedSmokeContainerAppUri -Name $resolvedContainerAppName | Out-Null
+}
 $dashboardBlobName = if ($mode.EffectivePackageMode -in @('hosted', 'dual')) {
     [string]$assetContract.dashboardBlobNames.hosted
 }
@@ -94,21 +130,8 @@ $result = [ordered]@{
 }
 
 if ($mode.RequiresHostedSurface) {
-    $resolvedContainerAppName = if ([string]::IsNullOrWhiteSpace($ContainerAppName)) {
-        Resolve-SingleResourceNameInGroup -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.App/containerApps' -FriendlyName 'Container App'
-    }
-    else {
-        $ContainerAppName
-    }
-    $containerApp = Get-AzCliJson -Arguments @(
-        'resource', 'show',
-        '--resource-group', $ResourceGroupName,
-        '--resource-type', 'Microsoft.App/containerApps',
-        '--name', $resolvedContainerAppName,
-        '--query', '{fqdn:properties.configuration.ingress.fqdn}',
-        '--output', 'json'
-    )
-    $uri = 'https://{0}' -f $containerApp.fqdn
+    # Re-read the bound app and endpoint immediately before sending a caller bearer.
+    $uri = Get-VerifiedSmokeContainerAppUri -Name $resolvedContainerAppName
     $headers = @{}
     if (-not [string]::IsNullOrWhiteSpace($AccessToken)) {
         $headers.Authorization = "Bearer $AccessToken"
