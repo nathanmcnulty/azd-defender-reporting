@@ -26,7 +26,12 @@ Add-Content -LiteralPath "$root/calls" -Value $call
 if (Test-Path "$root/failure") {
     if ($call.StartsWith((Get-Content "$root/failure" -Raw).Trim())) { exit 29 }
 }
-if ($call -in @('env get-values', 'env get-values --output json')) { Get-Content "$root/values" }
+if ($call -in @('env get-values', 'env get-values --output json')) {
+    if (Test-Path -LiteralPath "$root/stderr") {
+        [Console]::Error.WriteLine((Get-Content -LiteralPath "$root/stderr" -Raw).TrimEnd())
+    }
+    Get-Content -LiteralPath "$root/values"
+}
 exit 0
 '@ | Set-Content -LiteralPath $nativeScript
     if ($IsWindows) {
@@ -132,7 +137,7 @@ BeforeEach {
     $global:pub.BlobReads = 0
     $global:pub.Fqdn = 'ca.fixture.westus.azurecontainerapps.io'
     $global:pub.BlobEndpoint = 'https://reportstore.blob.core.windows.net/'
-    Remove-Item "$azdFixture/calls", "$azdFixture/failure" -ErrorAction SilentlyContinue
+    Remove-Item "$azdFixture/calls", "$azdFixture/failure", "$azdFixture/stderr" -ErrorAction SilentlyContinue
     Set-Content "$azdFixture/values" -Value '{}'
     $env:SKIP_HOSTED_AUTH_SETUP = $null
     $env:COMPUTE_KIND='functionapp';$env:WEB_KIND='none';$env:DASHBOARD_PACKAGE_MODE='auto'
@@ -408,6 +413,27 @@ param([string]`$RepositoryUrl, [string]`$Ref, [string]`$RepositoryPath)
         { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Out-Null } | Should -Throw $Expected
         $env:COMPUTE_KIND | Should -BeNullOrEmpty
         @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+
+    It 'rejects structured stderr alone without writing any defaults' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/values" -Value ''
+        Set-Content "$azdFixture/stderr" -Value '{}'
+        { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Out-Null } |
+            Should -Throw '*empty stdout*'
+        $env:COMPUTE_KIND | Should -BeNullOrEmpty
+        @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+
+    It 'keeps configured azd stdout when the CLI also emits stderr diagnostics' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/values" -Value '{"COMPUTE_KIND":"automation","WEB_KIND":"none","DASHBOARD_PACKAGE_MODE":"selfcontained"}'
+        Set-Content "$azdFixture/stderr" -Value 'fixture diagnostic'
+        $result = & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Select-Object -Last 1
+        $result.ComputeKind | Should -Be 'automation'
+        (Get-Content "$azdFixture/calls") -join ' ' | Should -Not -Match 'env set COMPUTE_KIND'
     }
 
     It 'persists defaults after a successful empty JSON object readback' {

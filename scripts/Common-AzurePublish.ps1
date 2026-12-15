@@ -310,9 +310,12 @@ function Get-AzdEnvironmentValues {
         return $script:AzdEnvironmentValues
     }
 
-    $arguments = @('env', 'get-values')
-    if ($RequireSuccessfulRead) { $arguments += @('--output', 'json') }
-    $commandOutput = @(& $azdCommand.Source @arguments 2>&1)
+    if ($RequireSuccessfulRead) {
+        $commandOutput = @(& $azdCommand.Source env get-values --output json 2>$null)
+    }
+    else {
+        $commandOutput = @(& $azdCommand.Source env get-values 2>&1)
+    }
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
         if ($RequireSuccessfulRead) { throw "azd env get-values failed with exit code $exitCode." }
