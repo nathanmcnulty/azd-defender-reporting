@@ -3,6 +3,14 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Get-BuildOnlyAutomationCandidate {
+    [PSCustomObject]@{
+        Ref = 'v2026.12.13'
+        Commit = '177c8647e20dd9aec039dcdcf0e973a5926e015c'
+        RunbookSha256 = 'f04c69c31f1bd08686b565d2dc6b8e204accac959741d5a0e8bad35a98ca0d9b'
+    }
+}
+
 function Resolve-AbsolutePath {
     [CmdletBinding()]
     param(

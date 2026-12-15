@@ -38,13 +38,14 @@ function Assert-AutomationRunbookParameterContract {
 
     # v2026.12.13 was qualified offline with its two new defaults enabled.
     # It is not approved for publication; unknown commits still use the pinned contract.
-    $reviewedCandidate = $UpstreamCommit -ceq '177c8647e20dd9aec039dcdcf0e973a5926e015c'
+    $buildOnlyCandidate = Get-BuildOnlyAutomationCandidate
+    $reviewedCandidate = $UpstreamCommit -ceq $buildOnlyCandidate.Commit
     if ($reviewedCandidate) {
-        if ($RunbookSha256 -cne 'f04c69c31f1bd08686b565d2dc6b8e204accac959741d5a0e8bad35a98ca0d9b') {
-            throw 'Generated runbook does not match the reviewed v2026.12.13 artifact SHA-256.'
+        if ($RunbookSha256 -cne $buildOnlyCandidate.RunbookSha256) {
+            throw "Generated runbook does not match the reviewed $($buildOnlyCandidate.Ref) artifact SHA-256."
         }
         if (-not $BuildOnly) {
-            throw 'The reviewed v2026.12.13 Automation contract is build-only pending native schedule qualification.'
+            throw "The reviewed $($buildOnlyCandidate.Ref) Automation contract is build-only pending native schedule qualification."
         }
     }
 

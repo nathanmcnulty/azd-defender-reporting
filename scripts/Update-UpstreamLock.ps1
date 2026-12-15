@@ -31,6 +31,11 @@ $candidate = & (Join-Path $PSScriptRoot 'Resolve-UpstreamRepo.ps1') -RepositoryU
 & (Join-Path $PSScriptRoot 'Validate-Repository.ps1') -UpstreamRepositoryPath $candidate.ResolvedPath -ValidateAllUpstreamContracts
 
 if ($UpdateLock -and ($CandidateRef -ne [string]$lock.ref -or $candidate.Commit -ne [string]$lock.commit)) {
+    $buildOnlyCandidate = Get-BuildOnlyAutomationCandidate
+    if ($candidate.Commit -eq $buildOnlyCandidate.Commit) {
+        throw "The reviewed $($buildOnlyCandidate.Ref) Automation contract is build-only pending native schedule qualification. Lock and vendor updates are blocked."
+    }
+
     $repoRoot = Split-Path $PSScriptRoot -Parent
     $archivePath = Join-Path $repoRoot 'vendor\defender-reporting-source.zip'
     $packageLockPath = Join-Path $repoRoot 'contracts\upstream-package.json'

@@ -3,6 +3,7 @@
 Describe 'Automation runbook parameter contract' {
     BeforeAll {
         $repoRoot = Split-Path $PSScriptRoot -Parent
+        . (Join-Path $repoRoot 'scripts/Common-AzurePublish.ps1')
         $publisherPath = Join-Path $repoRoot 'scripts/Publish-AutomationRunbook.ps1'
         $errors = $null
         $script:publisherAst = [System.Management.Automation.Language.Parser]::ParseFile($publisherPath, [ref]$null, [ref]$errors)
