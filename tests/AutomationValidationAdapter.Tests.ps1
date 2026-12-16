@@ -64,11 +64,15 @@ namespace AzdValidationTests {
             if($audience -eq 'ARM') {
                 $body=if($path -like '*/automationAccounts/aa-synthetic'){@{id=$path;identity=@{principalId=$(if($script:fault -eq 'Principal'){'33333333-3333-4333-8333-333333333333'}else{$script:context.AutomationPrincipalId})}}}
                     elseif($path -like '*/storageAccounts/syntheticstore'){@{id=$path;properties=@{primaryEndpoints=@{blob=$(if($script:fault -eq 'StorageEndpoint'){'https://foreign.blob.core.windows.net/'}else{'https://syntheticstore.blob.core.windows.net/'})}}}}
-                    elseif($path -match '/(schedules|jobSchedules|jobs)$'){
+                    elseif($path -match '/(schedules|jobSchedules|webhooks|jobs)$'){
                         $collection=$Matches[1]
+                        if ($collection -eq 'webhooks' -and ($script:fault -eq 'WebhookReadFailure' -or ([uri]$uri).Query -cne '?api-version=2024-10-23')) {
+                            return @{StatusCode=404;Bytes=[byte[]]@()}
+                        }
                         $value=@()
                         if($script:fault -eq 'Schedule' -and $collection -eq 'schedules'){$value=@(@{name='unexpected'})}
                         if($script:fault -eq 'Link' -and $collection -eq 'jobSchedules'){$value=@(@{name='unexpected'})}
+                        if($script:fault -eq 'Webhook' -and $collection -eq 'webhooks'){$value=@(@{name='unexpected'})}
                         if($script:fault -eq 'ActiveJob' -and $collection -eq 'jobs'){$value=@(@{properties=@{status='Running'}})}
                         if($script:fault -eq 'BadCollection'){$value=$null}
                         $listing=@{value=$value}
@@ -77,6 +81,8 @@ namespace AzdValidationTests {
                         if($script:fault -eq 'BooleanLink'){$listing.nextLink=$false}
                         if($script:fault -eq 'ArrayLink'){$listing.nextLink=@()}
                         if($script:fault -eq 'WhitespaceLink'){$listing.nextLink=' '}
+                        if($script:fault -eq 'NulLink' -and $collection -eq 'jobs'){$listing.nextLink=[string][char]0}
+                        if($script:fault -eq 'SoftHyphenLink' -and $collection -eq 'schedules'){$listing.nextLink=[string][char]0x00ad}
                         $listing
                     }
                     elseif($path -like '*/runbooks/Invoke-DashboardPipeline'){@{id=$path;properties=@{state=$(if($script:fault -eq 'Draft'){'New'}else{'Published'});runbookType='PowerShell';runtimeEnvironment=$(if($script:fault -eq 'RuntimeBinding'){'foreign-runtime'}else{'PowerShell-76-AzAccounts'})}}}
@@ -95,7 +101,7 @@ namespace AzdValidationTests {
                 $blobs=(@($entries | ForEach-Object {"<Blob><Name>$($_.name)</Name></Blob>"}) -join '')
                 if($script:fault -eq 'ExtraBlob'){$blobs+='<Blob><Name>unexpected.json</Name></Blob>'}
                 if($script:fault -eq 'MissingBlob'){$blobs=''}
-                $marker=if($script:fault -eq 'BlobPaged'){'more'}else{''}
+                $marker=switch($script:fault){'BlobPaged'{'more'} 'BlobSoftHyphenMarker'{'&#xAD;'} default{''}}
                 $xml="<EnumerationResults><Blobs>$blobs</Blobs><NextMarker>$marker</NextMarker></EnumerationResults>"
                 if($script:fault -eq 'Dtd'){$xml='<!DOCTYPE x [<!ENTITY e SYSTEM "file:///does-not-exist">]><EnumerationResults><Blobs>&e;</Blobs><NextMarker/></EnumerationResults>'}
                 return @{StatusCode=200;Bytes=[Text.Encoding]::UTF8.GetBytes($xml)}
@@ -145,14 +151,16 @@ Describe 'Exact remote synthetic preflight and request policy' {
         Invoke-TestPreflight | Should -BeTrue
         @($script:reads | Where-Object method -notin @('GET','HEAD')).Count | Should -Be 0
         @($script:reads | Where-Object uri -like '*comp=list*').Count | Should -Be 2
+        @($script:reads | Where-Object { $_.method -ceq 'GET' -and $_.uri -match '/webhooks\?api-version=2024-10-23$' }).Count | Should -Be 1
     }
-    It 'rejects an unqualified remote state: <_>' -ForEach @('Principal','StorageEndpoint','Schedule','Link','ActiveJob','BadCollection','Paged','NumericLink','BooleanLink','ArrayLink','WhitespaceLink','Draft','RunbookHash','ControlPresent','ControlDenied','ExtraBlob','MissingBlob','BlobPaged','Dtd','ArtifactHash','ArtifactSize') {
+    It 'rejects an unqualified remote state: <_>' -ForEach @('Principal','StorageEndpoint','Schedule','Link','Webhook','WebhookReadFailure','NulLink','SoftHyphenLink','ActiveJob','BadCollection','Paged','NumericLink','BooleanLink','ArrayLink','WhitespaceLink','Draft','RunbookHash','ControlPresent','ControlDenied','ExtraBlob','MissingBlob','BlobPaged','BlobSoftHyphenMarker','Dtd','ArtifactHash','ArtifactSize') {
         $script:fault=$_
         $expectedFailure=switch($script:fault){
             'Principal'{'*account identity*'} 'StorageEndpoint'{'*Storage binding*'}
-            'Schedule'{'*schedule-free*'} 'Link'{'*schedule-free*'} 'ActiveJob'{'*active job*'}
+            'Schedule'{'*schedule-free*'} 'Link'{'*schedule-free*'} 'Webhook'{'*schedule-free*'} 'WebhookReadFailure'{'*Required ARM read failed*'} 'ActiveJob'{'*active job*'}
             'BadCollection'{'*Incomplete Automation*'} 'Paged'{'*Incomplete Automation*'}
             'NumericLink'{'*Incomplete Automation*'} 'BooleanLink'{'*Incomplete Automation*'} 'ArrayLink'{'*Incomplete Automation*'} 'WhitespaceLink'{'*Incomplete Automation*'}
+            'NulLink'{'*Incomplete Automation*'} 'SoftHyphenLink'{'*Incomplete Automation*'} 'BlobSoftHyphenMarker'{'*blob enumeration*'}
             'Draft'{'*runbook metadata*'} 'RunbookHash'{'*runbook bytes*'}
             'ControlPresent'{'*Control-blob absence*'} 'ControlDenied'{'*Control-blob absence*'}
             'ExtraBlob'{'*blob count*'} 'MissingBlob'{'*blob count*'} 'BlobPaged'{'*blob enumeration*'}

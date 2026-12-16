@@ -61,7 +61,8 @@ stop; GET uses the same job URI. Payloads have exactly the six safe synthetic
 parameters. Even invalid worker protocol requests are rejected before authentication.
 
 Remote preflight reads the exact account/principal and storage endpoint, complete
-empty schedule/link inventories and a complete job list without unresolved jobs.
+empty schedule, job association and webhook inventories, and a complete job list
+without unresolved jobs. Every continuation marker must be genuinely empty.
 It checks Published PowerShell runbook metadata and exact content bytes, confirms
 the overriding control blob absent, and compares complete exports/templates blob
 inventories plus every selected blob's actual byte size and SHA256. Listings with

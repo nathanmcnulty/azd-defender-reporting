@@ -74,11 +74,12 @@ function Assert-AutomationValidationPreflight {
     $storage=Read-Object "${storageId}?api-version=2023-05-01"
     $blobBase="https://$($Context.StorageAccountName).blob.core.windows.net"
     if($storage.id -isnot [string] -or $storage.id -ine $storageId -or $storage.properties.primaryEndpoints.blob -cne "$blobBase/"){throw 'Storage binding mismatch.'}
-    foreach($collection in @('schedules','jobSchedules','jobs')) {
-        $listing=Read-Object "$accountId/${collection}?api-version=2024-10-23"
+    foreach($collection in @('schedules','jobSchedules','webhooks','jobs')) {
+        $apiVersion = if ($collection -in @('schedules','jobSchedules')) { '2023-11-01' } else { '2024-10-23' }
+        $listing=Read-Object "$accountId/${collection}?api-version=$apiVersion"
         if($listing.value -isnot [array] -or ($listing.Contains('nextLink') -and $null -ne $listing.nextLink -and
-            ($listing.nextLink -isnot [string] -or $listing.nextLink -cne ''))){throw 'Incomplete Automation collection.'}
-        if($collection -ne 'jobs' -and $listing.value.Count -ne 0){throw 'Account is not schedule-free.'}
+            ($listing.nextLink -isnot [string] -or $listing.nextLink.Length -ne 0))){throw 'Incomplete Automation collection.'}
+        if($collection -ne 'jobs' -and $listing.value.Count -ne 0){throw 'Account is not schedule-free or has a webhook.'}
         if($collection -eq 'jobs') {
             foreach($job in $listing.value){if($job.properties.status -cnotin @('Completed','Failed','Stopped')){throw 'Another unresolved or active job exists.'}}
         }
@@ -107,7 +108,7 @@ function Assert-AutomationValidationPreflight {
         $reader=[Xml.XmlReader]::Create($stream,$settings)
         try{$xml=[Xml.XmlDocument]::new();$xml.XmlResolver=$null;$xml.Load($reader)}finally{$reader.Dispose();$stream.Dispose()}
         if($xml.DocumentElement.Name -cne 'EnumerationResults' -or $null -eq $xml.SelectSingleNode('/EnumerationResults/Blobs') -or
-            $xml.SelectNodes('/EnumerationResults/NextMarker').Count -ne 1 -or $xml.SelectSingleNode('/EnumerationResults/NextMarker').InnerText -cne '' -or
+            $xml.SelectNodes('/EnumerationResults/NextMarker').Count -ne 1 -or $xml.SelectSingleNode('/EnumerationResults/NextMarker').InnerText.Length -ne 0 -or
             $xml.SelectNodes('/EnumerationResults/Blobs/BlobPrefix').Count -gt 0){throw 'Incomplete or unexpected blob enumeration.'}
         $observed=@($xml.SelectNodes('/EnumerationResults/Blobs/Blob'))
         if($observed.Count -ne $expected.Count){throw 'Unexpected blob count.'}

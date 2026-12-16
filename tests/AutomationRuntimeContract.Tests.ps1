@@ -55,7 +55,7 @@ Describe 'Locked Automation runtime and package metadata' {
         $script:packages.value[0].properties.default=$false
         Assert-AutomationRuntimeReadback -RuntimeId $script:runtimeId -Runtime $script:runtime -Packages $script:packages | Should -BeTrue
     }
-    It 'rejects incomplete or drifted runtime metadata: <_>' -ForEach @('WrongScope','Language','Version','ArrayLanguage','DefaultPackage','ExtraPackage','Paged','NumericNextLink','WrongModule','WrongVersion','Created','Failed','DefaultFlag','MissingDefault','NativeDefaultTrue','NativeDefaultString','NativeDefaultNull','NativeDefaultArray','NativeDefaultNumber','ConflictingDefault','ConflictingNative','MissingSize','StringSize','WrongSize') {
+    It 'rejects incomplete or drifted runtime metadata: <_>' -ForEach @('WrongScope','Language','Version','ArrayLanguage','DefaultPackage','ExtraPackage','Paged','NumericNextLink','NulNextLink','SoftHyphenNextLink','WrongModule','WrongVersion','Created','Failed','DefaultFlag','MissingDefault','NativeDefaultTrue','NativeDefaultString','NativeDefaultNull','NativeDefaultArray','NativeDefaultNumber','ConflictingDefault','ConflictingNative','MissingSize','StringSize','WrongSize') {
         switch($_){
             'WrongScope'{$script:runtime.id=$script:runtimeId.Replace('/synthetic/','/foreign/')}
             'Language'{$script:runtime.properties.runtime.language='Python'}
@@ -65,6 +65,8 @@ Describe 'Locked Automation runtime and package metadata' {
             'ExtraPackage'{$script:packages.value+=@{name='unexpected'}}
             'Paged'{$script:packages.nextLink='https://management.azure.com/more'}
             'NumericNextLink'{$script:packages.nextLink=0}
+            'NulNextLink'{$script:packages.nextLink=[string][char]0}
+            'SoftHyphenNextLink'{$script:packages.nextLink=[string][char]0x00ad}
             'WrongModule'{$script:packages.value[0].name='Az'}
             'WrongVersion'{$script:packages.value[0].properties.version='5.3.4'}
             'Created'{$script:packages.value[0].properties.provisioningState='Created'}
