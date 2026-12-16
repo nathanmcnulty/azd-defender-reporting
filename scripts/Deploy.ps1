@@ -18,6 +18,15 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'Common-AzurePublish.ps1')
 
+function Get-VerifiedAzdSelection {
+    $selected = Get-AzdEnvironmentValues -RequireSuccessfulRead
+    if ($selected['AZURE_SUBSCRIPTION_ID'] -ine $script:PublishTarget.SubscriptionId -or
+        $selected['AZURE_TENANT_ID'] -ine $script:PublishTarget.TenantId) {
+        throw 'The selected azd environment must match the explicit subscription and tenant.'
+    }
+    return $selected
+}
+
 Initialize-PublishTarget -SubscriptionId $SubscriptionId -TenantId $TenantId
 $SubscriptionId = $script:PublishTarget.SubscriptionId
 $TenantId = $script:PublishTarget.TenantId
@@ -38,11 +47,7 @@ if (-not $SkipProvision -or $PlanOnly) {
     }
 
     Assert-PublishTarget
-    $selected = Get-AzdEnvironmentValues -RequireSuccessfulRead
-    if ($selected['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
-        $selected['AZURE_TENANT_ID'] -ine $TenantId) {
-        throw 'The selected azd environment must match the explicit subscription and tenant before provisioning.'
-    }
+    $selected = Get-VerifiedAzdSelection
     if (-not [string]::IsNullOrWhiteSpace($ResourceGroupName) -and
         -not [string]::Equals($selected['AZURE_RESOURCE_GROUP'], $ResourceGroupName, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'The selected azd resource group must match the explicit resource group before provisioning.'
@@ -55,9 +60,15 @@ if (-not $SkipProvision -or $PlanOnly) {
     if ($PlanOnly) {
         return
     }
+
+    if ([string]::IsNullOrWhiteSpace($ResourceGroupName) -and (-not $SkipPublish -or $RunSmokeTest)) {
+        # Provisioning can create and record the resource group in the selected environment.
+        $selected = Get-VerifiedAzdSelection
+        $ResourceGroupName = $selected['AZURE_RESOURCE_GROUP']
+    }
 }
 
-$resolvedResourceGroupName = if ([string]::IsNullOrWhiteSpace($ResourceGroupName)) {
+$resolvedResourceGroupName = if ($SkipProvision -and [string]::IsNullOrWhiteSpace($ResourceGroupName)) {
     Get-EnvironmentValue -Name 'AZURE_RESOURCE_GROUP'
 }
 else {

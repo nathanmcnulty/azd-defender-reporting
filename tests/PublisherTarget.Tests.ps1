@@ -26,6 +26,9 @@ Add-Content -LiteralPath "$root/calls" -Value $call
 if (Test-Path "$root/failure") {
     if ($call.StartsWith((Get-Content "$root/failure" -Raw).Trim())) { exit 29 }
 }
+if ($call -eq 'provision' -and (Test-Path -LiteralPath "$root/after-provision")) {
+    Copy-Item -LiteralPath "$root/after-provision" -Destination "$root/values" -Force
+}
 if ($call -in @('env get-values', 'env get-values --output json')) {
     if (Test-Path -LiteralPath "$root/stderr") {
         [Console]::Error.WriteLine((Get-Content -LiteralPath "$root/stderr" -Raw).TrimEnd())
@@ -161,9 +164,10 @@ BeforeEach {
     $global:pub.BlobReads = 0
     $global:pub.Fqdn = 'ca.fixture.westus.azurecontainerapps.io'
     $global:pub.BlobEndpoint = 'https://reportstore.blob.core.windows.net/'
-    Remove-Item "$azdFixture/calls", "$azdFixture/failure", "$azdFixture/stderr" -ErrorAction SilentlyContinue
+    Remove-Item "$azdFixture/calls", "$azdFixture/failure", "$azdFixture/stderr", "$azdFixture/after-provision" -ErrorAction SilentlyContinue
     Set-Content "$azdFixture/values" -Value '{}'
     $env:SKIP_HOSTED_AUTH_SETUP = $null
+    $env:AZURE_RESOURCE_GROUP = $null
     $env:COMPUTE_KIND='functionapp';$env:WEB_KIND='none';$env:DASHBOARD_PACKAGE_MODE='auto'
     foreach($name in @('computeKindResolved','webKindResolved','dashboardPackageModeResolved')){[Environment]::SetEnvironmentVariable($name,$null)}
 }
@@ -414,6 +418,25 @@ Set-Content "$env:ASTRA_AZD_FIXTURE/values" 'AZURE_SUBSCRIPTION_ID=99999999-9999
         Set-Alias azd $nativeAzd
         & "$root/scripts/Deploy.ps1" @target -ResourceGroupName 'approved-rg' -PlanOnly:$Preview -SkipValidation -SkipPublish | Out-Null
         (Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json', $Call)
+    }
+    It 'publishes to the implicit resource group created by provisioning' {
+        $global:pub.UseNativeAzd = $true
+        $selection = @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
+        Set-Content "$azdFixture/values" $selection
+        Set-Content "$azdFixture/after-provision" ($selection + 'AZURE_RESOURCE_GROUP=rg')
+        Set-Alias azd $nativeAzd
+        $result = & "$root/scripts/Deploy.ps1" @target -SkipValidation
+        $result.ResourceGroupName | Should -BeExactly 'rg'
+        @($global:pub.Writes -match "^deployment group create --subscription $subscription --resource-group rg --name onedeploy-fn-1 ").Count | Should -Be 1
+    }
+    It 'rejects a changed azd target after provisioning before publication' {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
+        Set-Content "$azdFixture/after-provision" @('AZURE_SUBSCRIPTION_ID=99999999-9999-4999-8999-999999999999', "AZURE_TENANT_ID=$tenant", 'AZURE_RESOURCE_GROUP=rg')
+        Set-Alias azd $nativeAzd
+        { & "$root/scripts/Deploy.ps1" @target -SkipValidation | Out-Null } |
+            Should -Throw '*selected azd environment must match*'
+        $global:pub.Writes | Should -BeNullOrEmpty
     }
     It 'rejects <Fault> with <Selection> smoke resources before any smoke dispatch' -ForEach @(
         foreach ($selection in @('explicit', 'discovered')) {
