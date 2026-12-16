@@ -331,16 +331,23 @@ function Get-AzdEnvironmentValues {
     $values = @{}
     if ($RequireSuccessfulRead -and $commandText.StartsWith('{')) {
         try {
-            $json = ConvertFrom-Json -InputObject $commandText -AsHashtable -ErrorAction Stop
+            $json = [System.Text.Json.JsonDocument]::Parse($commandText)
         }
         catch {
             throw 'azd env get-values returned malformed JSON.'
         }
-        foreach ($entry in $json.GetEnumerator()) {
-            if ($entry.Value -isnot [string] -or $values.ContainsKey($entry.Key)) {
-                throw 'azd env get-values returned invalid environment entries.'
+        try {
+            # Inspect every property before inserting it into the environment map.
+            foreach ($entry in $json.RootElement.EnumerateObject()) {
+                if ($entry.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::String -or
+                    $values.ContainsKey($entry.Name)) {
+                    throw 'azd env get-values returned invalid environment entries.'
+                }
+                $values[$entry.Name] = $entry.Value.GetString()
             }
-            $values[$entry.Key] = $entry.Value
+        }
+        finally {
+            $json.Dispose()
         }
     }
     else {
