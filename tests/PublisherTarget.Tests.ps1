@@ -88,7 +88,24 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
         if (($a[0] -eq 'storage' -and $a[1] -eq 'blob') -or ($a[0] -eq 'deployment' -and $a[2] -eq 'create')) {
             if ($a -notcontains '--subscription') { throw 'Unscoped mutation tripwire.' }
             $global:pub.Writes.Add(($a -join ' '))
-            if($a -contains 'generate-sas'){ return 'fixture-sas' }
+            if ($a -contains 'generate-sas') {
+                $global:LASTEXITCODE = $global:pub.SasExitCode
+                return $global:pub.PackageSas
+            }
+            if ($a[0] -eq 'deployment' -and $global:pub.ObserveOneDeploy) {
+                $template = $a[[array]::IndexOf($a, '--template-file') + 1]
+                $parameters = $a[[array]::IndexOf($a, '--parameters') + 1].Substring(1)
+                $global:pub.OneDeployDirectory = Split-Path $parameters -Parent
+                $global:pub.OneDeployTemplate = Get-Content -LiteralPath $template -Raw
+                if (-not $IsWindows) {
+                    $global:pub.OneDeployDirectoryMode = [IO.File]::GetUnixFileMode($global:pub.OneDeployDirectory)
+                }
+                $packageUri = (Get-Content -LiteralPath $parameters -Raw | ConvertFrom-Json).parameters.packageUri.value
+                $global:pub.OneDeployInput = $packageUri
+                $global:pub.OneDeployAttempts++
+                $global:LASTEXITCODE = if ($global:pub.OneDeployAttempts -le $global:pub.OneDeployFailures) { $global:pub.OneDeployExitCode } else { 0 }
+                return @($global:pub.OneDeployDiagnostic, "Fixture provider diagnostic: $packageUri", "Fixture encoded diagnostic: sig%3Dfixture%2Bprivate%2Fsignature", 'Fixture decoded signature: fixture+private/signature')
+            }
             return
         }
         throw "Unexpected CLI tripwire: $($a -join ' ')"
@@ -133,6 +150,13 @@ BeforeEach {
     $global:pub.UseNativeAzd = $false
     $global:pub.NativeAzFailure = $null
     $global:pub.NativeAzd = $nativeAzd
+    $global:pub.PackageSas = 'sp=r&sig=fixture-sas'
+    $global:pub.SasExitCode = 0
+    $global:pub.OneDeployAttempts = 0
+    $global:pub.OneDeployFailures = 0
+    $global:pub.OneDeployDiagnostic = ''
+    $global:pub.ObserveOneDeploy = $false
+    $global:pub.OneDeployExitCode = 0
     $global:pub.AllowBlobRead = $false
     $global:pub.BlobReads = 0
     $global:pub.Fqdn = 'ca.fixture.westus.azurecontainerapps.io'
@@ -187,6 +211,60 @@ AfterAll {
         foreach($write in $global:pub.Writes){$write | Should -Match "--subscription $subscription"}
         @($global:pub.Cli | Where-Object {$_ -match '^account set'}).Count | Should -Be 0
         (az account show | ConvertFrom-Json).id | Should -Be '99999999-9999-4999-8999-999999999999'
+    }
+    It 'protects the OneDeploy SAS and removes staging after exit <ExitCode>' -ForEach @( @{ ExitCode = 0 }, @{ ExitCode = 17 } ) {
+        $global:pub.ObserveOneDeploy = $true
+        $global:pub.OneDeployExitCode = $ExitCode
+        $global:pub.OneDeployFailures = if ($ExitCode -eq 0) { 0 } else { 1 }
+        $global:pub.PackageSas = 'sp=r&sig=fixture%2Bprivate%2Fsignature'
+        $output = [Collections.Generic.List[object]]::new()
+        $publish = {
+            & "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish |
+                ForEach-Object { $output.Add($_) }
+        }
+        if ($ExitCode -eq 0) { & $publish } else { $publish | Should -Throw '*OneDeploy failed*' }
+
+        $global:pub.OneDeployInput | Should -BeExactly 'https://reportstore.blob.core.windows.net/packages/released-package.zip?sp=r&sig=fixture%2Bprivate%2Fsignature'
+        $global:pub.OneDeployTemplate | Should -Match '(?m)^@secure\(\)\s+param packageUri string\r?$'
+        if (-not $IsWindows) {
+            $global:pub.OneDeployDirectoryMode | Should -Be ([IO.UnixFileMode]448)
+        }
+        $diagnostics = $output | Out-String
+        $diagnostics | Should -Match 'Fixture provider diagnostic:'
+        $diagnostics | Should -Match 'Fixture encoded diagnostic: sig=\[redacted\]'
+        $diagnostics | Should -Not -Match 'fixture%2Bprivate%2Fsignature|fixture\+private/signature'
+        $global:pub.OneDeployDirectory | Should -Not -Exist
+    }
+    It 'keeps failed SAS generation output out of diagnostics and skips OneDeploy' {
+        $global:pub.PackageSas = 'provider failure containing sp=r&sig=fixture-do-not-echo'
+        $global:pub.SasExitCode = 19
+        $failure = $null
+        try {
+            & "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish | Out-Null
+        }
+        catch { $failure = $_.Exception.Message }
+        $failure | Should -Match 'Generating a read-only SAS.*19'
+        $failure | Should -Not -Match 'fixture-do-not-echo'
+        $global:pub.Writes | Should -HaveCount 2
+        ($global:pub.Writes -join ' ') | Should -Not -Match 'deployment group create'
+    }
+    It 'preserves classified deployment retries through <Outcome>' -ForEach @(
+        @{ Outcome = 'success'; Diagnostic = 'BadGatewayConnection'; Failures = 1; Attempts = 2 }
+        @{ Outcome = 'exhaustion'; Diagnostic = 'InaccessibleStorageException'; Failures = 5; Attempts = 5 }
+    ) {
+        Mock Start-Sleep { }
+        $global:pub.ObserveOneDeploy = $true
+        $global:pub.OneDeployExitCode = 17
+        $global:pub.OneDeployFailures = $Failures
+        $global:pub.OneDeployDiagnostic = $Diagnostic
+        $publish = {
+            & "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish | Out-Null
+        }
+        if ($Outcome -eq 'success') { & $publish }
+        else { $publish | Should -Throw '*attempt 5/5*' }
+        $global:pub.OneDeployAttempts | Should -Be $Attempts
+        Should -Invoke Start-Sleep -Times ($Attempts - 1) -Exactly
+        $global:pub.OneDeployDirectory | Should -Not -Exist
     }
     It 'rejects a wrong resource binding before the first write' {
         $global:pub.ResourceMismatch=$true
