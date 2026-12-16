@@ -113,7 +113,7 @@ The maintained publisher still builds, verifies and publishes the locked
 runbook, its runtime, templates and variables. It creates no schedule, schedule
 association or job, and does not disable or delete existing scheduling. Before
 publication, it requires complete, empty inventories of schedules, job-schedule
-links and [webhooks](https://learn.microsoft.com/en-us/rest/api/automation/webhook/list-by-automation-account?view=rest-automation-2023-11-01).
+links and [webhooks](https://learn.microsoft.com/en-us/rest/api/automation/webhook/list-by-automation-account?view=rest-automation-2024-10-23).
 It checks again immediately before publishing the runbook. Existing triggers,
 duplicate properties, and failed, malformed or partial inventories stop publication. Use a new
 dedicated account and coordinate exclusive access during the operation. A

@@ -132,6 +132,12 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
         $global:pub.Requests.Add([pscustomobject]@{Uri=[string]$Uri;Method=[string]$Method;Body=$Body})
         if ($Method -eq 'GET' -and $Uri -match '/(schedules|jobSchedules|webhooks)\?') {
             $collection=$Matches[1]
+            if ($global:pub.ScheduleState -eq 'PinnedApiVersions') {
+                $apiVersion = if ($collection -eq 'webhooks') { '2024-10-23' } else { '2023-11-01' }
+                if (-not $Uri.EndsWith("?api-version=$apiVersion", [StringComparison]::Ordinal)) {
+                    return @{StatusCode=404;Content='{"error":{"code":"NotFound"}}'}
+                }
+            }
             if($global:pub.ScheduleReadFailure){throw 'Fixture schedule read failure'}
             $value=switch($global:pub.ScheduleState){
                 'Malformed' {@{unexpected='missing value'}}
@@ -411,6 +417,13 @@ AfterAll {
         $result=& "$root/scripts/Publish-AutomationRunbook.ps1" @target -ResourceGroupName rg -AutomationAccountName aa -StorageAccountName reportstore -ManualOnly
         $result.ManualOnly | Should -BeTrue
         @($global:pub.Writes | Where-Object {$_ -match '/(schedules|jobSchedules|webhooks|jobs)(/|\?)'}).Count | Should -Be 0
+    }
+    It 'uses the documented Automation inventory API versions before admitting manual-only publication' {
+        $env:COMPUTE_KIND = 'automation'
+        $global:pub.ScheduleState = 'PinnedApiVersions'
+        $published = & "$root/scripts/Publish-AutomationRunbook.ps1" @target -ResourceGroupName rg -AutomationAccountName aa -StorageAccountName reportstore -ManualOnly
+        $published.ManualOnly | Should -BeTrue
+        @($global:pub.Requests | Where-Object { $_.Method -eq 'GET' -and $_.Uri -match '/webhooks\?api-version=2024-10-23$' }).Count | Should -Be 2
     }
     It 'rejects manual-only mode on <Compute>/<Web>/<Package> before any write through <Entry>' -ForEach @(
         foreach($entry in @('Publish-AutomationRunbook','Publish-Deployment','Deploy')){

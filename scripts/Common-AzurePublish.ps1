@@ -489,7 +489,8 @@ function Assert-AutomationTriggersAbsent {
         -ResourceType 'Microsoft.Automation/automationAccounts' -Name $AutomationAccountName
 
     foreach ($collection in @('schedules', 'jobSchedules', 'webhooks')) {
-        $url = "https://management.azure.com$($account.id)/${collection}?api-version=2023-11-01"
+        $apiVersion = if ($collection -eq 'webhooks') { '2024-10-23' } else { '2023-11-01' }
+        $url = "https://management.azure.com$($account.id)/${collection}?api-version=$apiVersion"
         $headers = @{
             Authorization = 'Bearer {0}' -f (Get-AzAccessToken -Url $url)
             Accept = 'application/json'
