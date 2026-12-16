@@ -101,7 +101,7 @@ namespace AzdValidationTests {
                 $blobs=(@($entries | ForEach-Object {"<Blob><Name>$($_.name)</Name></Blob>"}) -join '')
                 if($script:fault -eq 'ExtraBlob'){$blobs+='<Blob><Name>unexpected.json</Name></Blob>'}
                 if($script:fault -eq 'MissingBlob'){$blobs=''}
-                $marker=switch($script:fault){'BlobPaged'{'more'} 'BlobSoftHyphenMarker'{'&#xAD;'} default{''}}
+                $marker=switch($script:fault){'BlobPaged'{'more'} 'BlobSoftHyphenMarker'{'&#xAD;'} 'BlobWhitespaceMarker'{'   '} default{''}}
                 $xml="<EnumerationResults><Blobs>$blobs</Blobs><NextMarker>$marker</NextMarker></EnumerationResults>"
                 if($script:fault -eq 'Dtd'){$xml='<!DOCTYPE x [<!ENTITY e SYSTEM "file:///does-not-exist">]><EnumerationResults><Blobs>&e;</Blobs><NextMarker/></EnumerationResults>'}
                 return @{StatusCode=200;Bytes=[Text.Encoding]::UTF8.GetBytes($xml)}
@@ -153,14 +153,14 @@ Describe 'Exact remote synthetic preflight and request policy' {
         @($script:reads | Where-Object uri -like '*comp=list*').Count | Should -Be 2
         @($script:reads | Where-Object { $_.method -ceq 'GET' -and $_.uri -match '/webhooks\?api-version=2024-10-23$' }).Count | Should -Be 1
     }
-    It 'rejects an unqualified remote state: <_>' -ForEach @('Principal','StorageEndpoint','Schedule','Link','Webhook','WebhookReadFailure','NulLink','SoftHyphenLink','ActiveJob','BadCollection','Paged','NumericLink','BooleanLink','ArrayLink','WhitespaceLink','Draft','RunbookHash','ControlPresent','ControlDenied','ExtraBlob','MissingBlob','BlobPaged','BlobSoftHyphenMarker','Dtd','ArtifactHash','ArtifactSize') {
+    It 'rejects an unqualified remote state: <_>' -ForEach @('Principal','StorageEndpoint','Schedule','Link','Webhook','WebhookReadFailure','NulLink','SoftHyphenLink','ActiveJob','BadCollection','Paged','NumericLink','BooleanLink','ArrayLink','WhitespaceLink','Draft','RunbookHash','ControlPresent','ControlDenied','ExtraBlob','MissingBlob','BlobPaged','BlobSoftHyphenMarker','BlobWhitespaceMarker','Dtd','ArtifactHash','ArtifactSize') {
         $script:fault=$_
         $expectedFailure=switch($script:fault){
             'Principal'{'*account identity*'} 'StorageEndpoint'{'*Storage binding*'}
             'Schedule'{'*schedule-free*'} 'Link'{'*schedule-free*'} 'Webhook'{'*schedule-free*'} 'WebhookReadFailure'{'*Required ARM read failed*'} 'ActiveJob'{'*active job*'}
             'BadCollection'{'*Incomplete Automation*'} 'Paged'{'*Incomplete Automation*'}
             'NumericLink'{'*Incomplete Automation*'} 'BooleanLink'{'*Incomplete Automation*'} 'ArrayLink'{'*Incomplete Automation*'} 'WhitespaceLink'{'*Incomplete Automation*'}
-            'NulLink'{'*Incomplete Automation*'} 'SoftHyphenLink'{'*Incomplete Automation*'} 'BlobSoftHyphenMarker'{'*blob enumeration*'}
+            'NulLink'{'*Incomplete Automation*'} 'SoftHyphenLink'{'*Incomplete Automation*'} 'BlobSoftHyphenMarker'{'*blob enumeration*'} 'BlobWhitespaceMarker'{'*blob enumeration*'}
             'Draft'{'*runbook metadata*'} 'RunbookHash'{'*runbook bytes*'}
             'ControlPresent'{'*Control-blob absence*'} 'ControlDenied'{'*Control-blob absence*'}
             'ExtraBlob'{'*blob count*'} 'MissingBlob'{'*blob count*'} 'BlobPaged'{'*blob enumeration*'}

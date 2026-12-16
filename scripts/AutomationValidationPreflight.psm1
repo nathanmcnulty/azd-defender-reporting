@@ -106,7 +106,7 @@ function Assert-AutomationValidationPreflight {
         $settings=[Xml.XmlReaderSettings]::new();$settings.DtdProcessing=[Xml.DtdProcessing]::Prohibit;$settings.XmlResolver=$null
         $stream=[IO.MemoryStream]::new($response.Bytes,$false)
         $reader=[Xml.XmlReader]::Create($stream,$settings)
-        try{$xml=[Xml.XmlDocument]::new();$xml.XmlResolver=$null;$xml.Load($reader)}finally{$reader.Dispose();$stream.Dispose()}
+        try{$xml=[Xml.XmlDocument]::new();$xml.XmlResolver=$null;$xml.PreserveWhitespace=$true;$xml.Load($reader)}finally{$reader.Dispose();$stream.Dispose()}
         if($xml.DocumentElement.Name -cne 'EnumerationResults' -or $null -eq $xml.SelectSingleNode('/EnumerationResults/Blobs') -or
             $xml.SelectNodes('/EnumerationResults/NextMarker').Count -ne 1 -or $xml.SelectSingleNode('/EnumerationResults/NextMarker').InnerText.Length -ne 0 -or
             $xml.SelectNodes('/EnumerationResults/Blobs/BlobPrefix').Count -gt 0){throw 'Incomplete or unexpected blob enumeration.'}
