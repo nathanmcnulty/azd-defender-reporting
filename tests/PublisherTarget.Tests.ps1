@@ -392,6 +392,29 @@ Set-Content "$env:ASTRA_AZD_FIXTURE/values" 'AZURE_SUBSCRIPTION_ID=99999999-9999
         & "$root/scripts/Deploy.ps1" -PlanOnly:$Preview -SkipValidation -SkipPublish | Out-Null
         (Get-Content "$azdFixture/calls") | Should -Be @('env get-values', 'env get-values --output json', $Call)
     }
+    It 'rejects <Selection> resource group before <Operation> with an explicit target group' -ForEach @(
+        @{ Operation = 'preview'; Preview = $true; Selection = 'a different'; Group = 'other-rg' }
+        @{ Operation = 'provision'; Preview = $false; Selection = 'a different'; Group = 'other-rg' }
+        @{ Operation = 'preview'; Preview = $true; Selection = 'an unset'; Group = '' }
+        @{ Operation = 'provision'; Preview = $false; Selection = 'an unset'; Group = '' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant", "AZURE_RESOURCE_GROUP=$Group")
+        Set-Alias azd $nativeAzd
+        { & "$root/scripts/Deploy.ps1" @target -ResourceGroupName 'approved-rg' -PlanOnly:$Preview -SkipValidation -SkipPublish | Out-Null } |
+            Should -Throw '*selected azd resource group must match*'
+        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+    It 'allows the freshly matched explicit resource group before <Operation>' -ForEach @(
+        @{ Operation = 'preview'; Preview = $true; Call = 'provision --preview' }
+        @{ Operation = 'provision'; Preview = $false; Call = 'provision' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant", 'AZURE_RESOURCE_GROUP=APPROVED-RG')
+        Set-Alias azd $nativeAzd
+        & "$root/scripts/Deploy.ps1" @target -ResourceGroupName 'approved-rg' -PlanOnly:$Preview -SkipValidation -SkipPublish | Out-Null
+        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json', $Call)
+    }
     It 'rejects <Fault> with <Selection> smoke resources before any smoke dispatch' -ForEach @(
         foreach ($selection in @('explicit', 'discovered')) {
             foreach ($fault in @('storage ID', 'storage endpoint', 'app ID', 'app endpoint', 'app name', 'app port')) {

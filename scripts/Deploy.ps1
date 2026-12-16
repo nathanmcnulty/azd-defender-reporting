@@ -43,6 +43,10 @@ if (-not $SkipProvision -or $PlanOnly) {
         $selected['AZURE_TENANT_ID'] -ine $TenantId) {
         throw 'The selected azd environment must match the explicit subscription and tenant before provisioning.'
     }
+    if (-not [string]::IsNullOrWhiteSpace($ResourceGroupName) -and
+        -not [string]::Equals($selected['AZURE_RESOURCE_GROUP'], $ResourceGroupName, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The selected azd resource group must match the explicit resource group before provisioning.'
+    }
 
     & azd @provisionArguments
     if ($LASTEXITCODE -ne 0) {

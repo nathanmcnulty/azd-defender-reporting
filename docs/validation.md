@@ -105,8 +105,10 @@ All maintained publication entrypoints accept `-SubscriptionId` and `-TenantId`.
 When omitted, they resolve `AZURE_SUBSCRIPTION_ID` and `AZURE_TENANT_ID` from the
 process or selected azd environment. CLI defaults never establish approval and
 are never changed. `Deploy.ps1` additionally requires the selected azd environment
-to match both selectors before provisioning; publication-only execution can use
-`-SkipProvision`. The read-only smoke entrypoint receives the same selectors.
+to match both selectors before provisioning. When a resource group is supplied,
+the selected azd environment must also name that group before provisioning or
+preview. Publication-only execution can use `-SkipProvision`. The read-only
+smoke entrypoint receives the same selectors.
 
 The local operator guard adapts the subscription/tenant/Enabled checks reviewed
 in azd-reference commit `59522c4` (PR #131). A scoped CLI account check and a newly
