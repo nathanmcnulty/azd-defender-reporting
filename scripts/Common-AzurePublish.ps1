@@ -500,24 +500,36 @@ function Assert-AutomationTriggersAbsent {
         if ([int]$httpResponse.StatusCode -ne 200) {
             throw "-ManualOnly could not read the complete '$collection' inventory (HTTP $($httpResponse.StatusCode))."
         }
-        # Preserve and validate the root shape here, before PowerShell can
-        # enumerate a singleton array through a helper's return pipeline.
         try {
-            $response = ConvertFrom-Json -InputObject ([string]$httpResponse.Content) -NoEnumerate -ErrorAction Stop
+            $inventory = [System.Text.Json.JsonDocument]::Parse([string]$httpResponse.Content)
         }
         catch {
             throw "-ManualOnly could not parse the '$collection' inventory as JSON."
         }
-        # A partial, missing or malformed listing cannot establish an isolated,
-        # trigger-free account. Do not disable or delete another operator's work.
-        if ($response -isnot [pscustomobject] -or -not $response.PSObject.Properties['value'] -or
-            $response.value -isnot [array] -or $response.value.Count -ne 0) {
-            throw "-ManualOnly requires an Automation account with no schedules, job-schedule links or webhooks; '$collection' was not confirmed empty."
+        try {
+            $properties = @{}
+            if ($inventory.RootElement.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                foreach ($property in $inventory.RootElement.EnumerateObject()) {
+                    if ($properties.ContainsKey($property.Name)) {
+                        throw "-ManualOnly found duplicate properties in the '$collection' inventory."
+                    }
+                    $properties[$property.Name] = $property.Value
+                }
+            }
+
+            # Incomplete or ambiguous responses cannot establish a trigger-free account.
+            $items = $properties['value']
+            if ($null -eq $items -or $items.ValueKind -ne [System.Text.Json.JsonValueKind]::Array -or $items.GetArrayLength() -ne 0) {
+                throw "-ManualOnly requires an Automation account with no schedules, job-schedule links or webhooks; '$collection' was not confirmed empty."
+            }
+            $nextLink = $properties['nextLink']
+            if ($null -ne $nextLink -and $nextLink.ValueKind -ne [System.Text.Json.JsonValueKind]::Null -and
+                ($nextLink.ValueKind -ne [System.Text.Json.JsonValueKind]::String -or $nextLink.GetString() -cne '')) {
+                throw "-ManualOnly requires a complete '$collection' inventory with no continuation link."
+            }
         }
-        $nextLink = $response.PSObject.Properties['nextLink']
-        if ($nextLink -and $null -ne $nextLink.Value -and
-            ($nextLink.Value -isnot [string] -or $nextLink.Value -ne '')) {
-            throw "-ManualOnly requires a complete '$collection' inventory with no continuation link."
+        finally {
+            $inventory.Dispose()
         }
     }
 }

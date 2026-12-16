@@ -157,6 +157,15 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
                 'ArrayRoot' {'[{"value":[]}]'}
                 'NullRoot' {'null'}
                 'InvalidJson' {'not-json'}
+                'DuplicateValue' {'{"value":[{"name":"existing"}],"value":[]}'}
+                'EscapedDuplicateValue' {'{"valu\u0065":[{"name":"existing"}],"value":[]}'}
+                'DuplicateNextLink' {'{"value":[],"nextLink":"https://management.azure.com/more","nextLink":null}'}
+                'CaseDuplicateNextLink' {'{"value":[],"NextLink":"https://management.azure.com/more","nextLink":null}'}
+                'LateDuplicateValue' {
+                    if ($collection -eq 'schedules' -and @($global:pub.Requests | Where-Object { $_.Uri -match '/schedules\?' }).Count -gt 1) {
+                        '{"value":[{"name":"existing"}],"value":[]}'
+                    } else { '{"value":[]}' }
+                }
                 default {ConvertTo-Json -InputObject $value -Depth 10}
             }
             $statusCode=switch($global:pub.ScheduleState){'PartialResponse'{206};'HttpFailure'{500};default{200}}
@@ -370,6 +379,27 @@ AfterAll {
         $expectedError=if($State -eq 'FailedRead'){'*Fixture schedule read failure*'}else{'*ManualOnly*'}
         {& "$root/scripts/$Entry.ps1" @target -ResourceGroupName rg -AutomationAccountName aa -StorageAccountName reportstore -ManualOnly | Out-Null} | Should -Throw $expectedError
         $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'rejects duplicate manual-only inventory properties through <Entry> (<State>)' -ForEach @(
+        foreach ($entry in @('Publish-AutomationRunbook','Publish-Deployment')) {
+            foreach ($state in @('DuplicateValue','EscapedDuplicateValue','DuplicateNextLink','CaseDuplicateNextLink')) {
+                @{Entry=$entry;State=$state}
+            }
+        }
+    ) {
+        $env:COMPUTE_KIND = 'automation'
+        $global:pub.ScheduleState = $State
+        { & "$root/scripts/$Entry.ps1" @target -ResourceGroupName rg -AutomationAccountName aa -StorageAccountName reportstore -ManualOnly | Out-Null } |
+            Should -Throw '*ManualOnly*'
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'withholds manual-only activation when duplicate manual-only inventory properties appear after staging' {
+        $env:COMPUTE_KIND = 'automation'
+        $global:pub.ScheduleState = 'LateDuplicateValue'
+        { & "$root/scripts/Publish-AutomationRunbook.ps1" @target -ResourceGroupName rg -AutomationAccountName aa -StorageAccountName reportstore -ManualOnly -SkipTemplatePublish } |
+            Should -Throw '*ManualOnly*'
+        @($global:pub.Writes | Where-Object { $_ -match '/draft/' }).Count | Should -BeGreaterThan 0
+        @($global:pub.Writes | Where-Object { $_ -match '/publish\?' }).Count | Should -Be 0
     }
     It 'accepts a complete empty manual-only inventory with <State>' -ForEach @(
         @{State='NullNextLink'},@{State='EmptyNextLink'}

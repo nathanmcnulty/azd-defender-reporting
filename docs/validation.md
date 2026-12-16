@@ -115,7 +115,7 @@ association or job, and does not disable or delete existing scheduling. Before
 publication, it requires complete, empty inventories of schedules, job-schedule
 links and [webhooks](https://learn.microsoft.com/en-us/rest/api/automation/webhook/list-by-automation-account?view=rest-automation-2023-11-01).
 It checks again immediately before publishing the runbook. Existing triggers,
-malformed inventories and failed or partial reads stop the publication. Use a new
+duplicate properties, and failed, malformed or partial inventories stop publication. Use a new
 dedicated account and coordinate exclusive access during the operation. A
 concurrent change can still be detected after templates or the draft were staged.
 
