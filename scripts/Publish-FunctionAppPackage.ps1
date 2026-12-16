@@ -163,14 +163,18 @@ function Publish-ReleasedPackageBlob {
         --permissions r `
         --expiry $sasExpiry `
         --https-only `
-        --output tsv 2>&1)
-
-    $sasToken = Get-TextFromProcessOutput -Output $sasOutput
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sasToken)) {
-        throw "Generating a read-only SAS for '$releasedPackageFileName' failed. Ensure the signed-in principal has blob data access to '$StorageAccountName'. $sasToken"
+        --output tsv 2>$null)
+    $sasExitCode = $LASTEXITCODE
+    if ($sasExitCode -ne 0) {
+        throw "Generating a read-only SAS for '$releasedPackageFileName' failed with exit code $sasExitCode. Ensure the signed-in principal has blob data access to '$StorageAccountName'."
     }
 
-    return ('{0}/{1}?{2}' -f $ContainerUri.TrimEnd('/'), $releasedPackageFileName, $sasToken.TrimStart('?'))
+    $sasToken = (Get-TextFromProcessOutput -Output $sasOutput).TrimStart('?')
+    if ($sasToken -match '\s' -or $sasToken -notmatch '(?:^|&)sig=[^&?]+(?:&|$)') {
+        throw "Azure CLI returned an invalid read-only SAS for '$releasedPackageFileName'."
+    }
+
+    return ('{0}/{1}?{2}' -f $ContainerUri.TrimEnd('/'), $releasedPackageFileName, $sasToken)
 }
 
 function Invoke-FunctionAppOneDeploy {
@@ -184,13 +188,19 @@ function Invoke-FunctionAppOneDeploy {
         [string]$FunctionAppName
     )
 
-    $operationToken = [System.Guid]::NewGuid().ToString('N')
-    $templatePath = Join-Path ([System.IO.Path]::GetTempPath()) ('onedeploy-{0}.bicep' -f $operationToken)
-    $parametersPath = Join-Path ([System.IO.Path]::GetTempPath()) ('onedeploy-{0}.parameters.json' -f $operationToken)
-    @'
+    $packageAddress = [uri]$PackageUri
+    $sasQuery = $packageAddress.Query.TrimStart('?')
+    $sasSignature = [regex]::Match($sasQuery, '(?:^|&)sig=([^&]+)').Groups[1].Value
+    $temporaryDirectory = [IO.Directory]::CreateTempSubdirectory('onedeploy-').FullName
+    $maxAttempts = 5
+    try {
+        $templatePath = Join-Path $temporaryDirectory 'main.bicep'
+        $parametersPath = Join-Path $temporaryDirectory 'main.parameters.json'
+        @'
 targetScope = 'resourceGroup'
 
 param functionAppName string
+@secure()
 param packageUri string
 
 resource oneDeploy 'Microsoft.Web/sites/extensions@2022-09-01' = {
@@ -206,21 +216,19 @@ resource oneDeploy 'Microsoft.Web/sites/extensions@2022-09-01' = {
 }
 '@ | Set-Content -LiteralPath $templatePath -Encoding utf8
 
-    @{
-        '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
-        contentVersion = '1.0.0.0'
-        parameters = @{
-            functionAppName = @{
-                value = $FunctionAppName
+        @{
+            '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+            contentVersion = '1.0.0.0'
+            parameters = @{
+                functionAppName = @{
+                    value = $FunctionAppName
+                }
+                packageUri = @{
+                    value = $PackageUri
+                }
             }
-            packageUri = @{
-                value = $PackageUri
-            }
-        }
-    } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $parametersPath -Encoding utf8
+        } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $parametersPath -Encoding utf8
 
-    $maxAttempts = 5
-    try {
         for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             $deploymentName = 'onedeploy-{0}-{1}' -f $FunctionAppName, $attempt
             Assert-PublishTarget
@@ -232,16 +240,27 @@ resource oneDeploy 'Microsoft.Web/sites/extensions@2022-09-01' = {
                 --only-show-errors `
                 --output none 2>&1)
 
+            $deployExitCode = $LASTEXITCODE
             $deployText = Get-TextFromProcessOutput -Output $deployOutput
             if (-not [string]::IsNullOrWhiteSpace($deployText)) {
-                foreach ($line in ($deployText -split "`r?`n")) {
+                $safeDeployText = $deployText
+                if ($sasQuery) {
+                    $safeDeployText = $safeDeployText.Replace($PackageUri, $packageAddress.GetLeftPart([UriPartial]::Path))
+                    $safeDeployText = $safeDeployText.Replace($sasQuery, '[redacted SAS]')
+                    $safeDeployText = $safeDeployText -replace '(?i)\bsig(?:=|%3d)[^\s&"''<>]+', 'sig=[redacted]'
+                    if ($sasSignature) {
+                        $safeDeployText = $safeDeployText.Replace($sasSignature, '[redacted]', [StringComparison]::OrdinalIgnoreCase)
+                        $safeDeployText = $safeDeployText.Replace([uri]::UnescapeDataString($sasSignature), '[redacted]')
+                    }
+                }
+                foreach ($line in ($safeDeployText -split "`r?`n")) {
                     if (-not [string]::IsNullOrWhiteSpace($line)) {
                         Write-Output $line
                     }
                 }
             }
 
-            if ($LASTEXITCODE -eq 0) {
+            if ($deployExitCode -eq 0) {
                 return
             }
 
@@ -264,8 +283,7 @@ resource oneDeploy 'Microsoft.Web/sites/extensions@2022-09-01' = {
         }
     }
     finally {
-        Remove-Item -LiteralPath $templatePath -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $parametersPath -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $temporaryDirectory -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     throw "Function App OneDeploy failed for '$FunctionAppName' after $maxAttempts attempt(s)."

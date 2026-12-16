@@ -103,9 +103,10 @@ See [docs/upstream-integration.md](docs/upstream-integration.md) for the exact b
    azd env set HOSTED_AUTH_SECURITY_GROUP "Dashboard Viewers"  # optional; omit for tenant-wide authenticated-user access
    ```
 
-4. Validate, provision, publish, and optionally smoke test through the unified entrypoint. The selected azd environment must match the explicit subscription and tenant before provisioning.
+4. Validate, provision, publish, and optionally smoke test through the unified entrypoint. Before provisioning, the selected azd environment must match the subscription, tenant, and any explicit resource group.
 
    ```powershell
+   azd env set AZURE_RESOURCE_GROUP <rg>
    .\scripts\Deploy.ps1 -ResourceGroupName <rg>
    .\scripts\Deploy.ps1 -ResourceGroupName <rg> -RunSmokeTest
    ```
