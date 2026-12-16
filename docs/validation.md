@@ -99,6 +99,80 @@ Optional live publish validation can now exercise the full Flex Consumption publ
 
 Live validation is intentionally separate because it mutates Azure resources and requires credentials; ordinary pull-request validation remains deterministic and Azure-free.
 
+## Manual-only Automation validation (issue #26)
+
+For a separately approved, isolated `automation` / `none` / `selfcontained`
+validation cell, pass `-ManualOnly` to `Deploy.ps1`, `Publish-Deployment.ps1`, or
+`Publish-AutomationRunbook.ps1`. `auto` is accepted when it resolves to
+`selfcontained`. This explicit switch is not persisted in the azd environment.
+Omitting it preserves the production daily-schedule behavior. For publication
+through `Deploy.ps1`, also pass `-SkipProvision` and use a separately provisioned
+isolated account. This keeps infrastructure changes outside manual-only admission.
+
+The maintained publisher still builds, verifies and publishes the locked
+runbook, its runtime, templates and variables. It creates no schedule, schedule
+association or job, and does not disable or delete existing scheduling. Before
+publication, it requires complete, empty inventories of schedules, job-schedule
+links and [webhooks](https://learn.microsoft.com/en-us/rest/api/automation/webhook/list-by-automation-account?view=rest-automation-2024-10-23).
+It checks again immediately before publishing the runbook. Existing triggers,
+duplicate properties, and failed, malformed or partial inventories stop publication. Use a new
+dedicated account and coordinate exclusive access during the operation. A
+concurrent change can still be detected after templates or the draft were staged.
+
+`-BuildOnly` and fully specified `Publish-Deployment.ps1 -PlanOnly` remain offline.
+Their output describes the requested mode; it does not establish Azure scheduling
+state. `Deploy.ps1 -PlanOnly` still performs its existing guarded infrastructure
+preview. Do not rerun normal publication without `-ManualOnly` during this cell:
+normal publication intentionally enables the daily schedule.
+
+After separate approval, manually start the published runbook through the
+[Azure Automation ARM Jobs API](https://learn.microsoft.com/en-us/rest/api/automation/job/create?view=rest-automation-2024-10-23),
+using the same explicit subscription/tenant and fresh Enabled-state guard before
+each mutation. This supports Entra authentication without a Function host key,
+Automation webhook, storage key or new credential. Bind the exact account,
+runbook and job ID; reconcile an uncertain job submission rather than replaying it.
+Keep any bounded job count, timeout/stop policy and cleanup in the approval packet.
+
+A synthetic existing-export smoke must explicitly pass `UseExistingExportsOnly=true`,
+`IncludeAdvancedHunting=false`, `UseDirectMergeDeviceLookup=false`,
+`DashboardDeliveryMode=SelfContained` and `Export=BlobStorage`, with only approved
+synthetic inputs in the isolated account. It exercises the native runtime,
+managed-identity storage access and report output, not real Defender API access,
+live data export, daily scheduling or the other deployment-matrix cells.
+No deployment, job, role grant, data upload or cleanup is authorized by this
+documentation or by passing offline tests.
+
+## Automation runtime storage permissions
+
+New Automation deployments assign the runbook's managed identity **Storage Blob
+Data Contributor** on the wrapper storage account, without the redundant Blob
+Data Owner assignment. The locked runbook uses bearer-authenticated Blob
+operations to list/read inputs and templates, write exports/status/cache/report
+blobs, and delete or migrate its old artifacts. Those operations are covered by
+[Blob Data Contributor](https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/storage#storage-blob-data-contributor).
+The [operation-to-permission mapping](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory#permissions-for-calling-data-operations)
+also covers the optional blob tier set during upload. The runbook does not set
+filesystem ownership or ACLs, which are among the additional
+capabilities supplied by Blob Data Owner. This does not alter Defender API
+application permissions, dependency selection or native qualification gates.
+
+Automation gets the same storage role with or without a hosted dashboard. The
+Container App separately gets Blob Data Reader only when `WEB_KIND=containerapp`.
+Function and deployer role assignments, default daily scheduling, and manual-only
+publication behavior are unchanged. `tests/AutomationRbac.Tests.ps1` compiles the actual Bicep
+module graph and checks the enabled role IDs, account scope, identity binding
+and unchanged Function/deployer role sets. Bicep must be installed before tests;
+the tests perform no login or deployment.
+
+**Existing deployments require a separate migration decision.**
+[Incremental ARM deployment](https://learn.microsoft.com/en-us/azure/azure-resource-manager/templates/deployment-modes)
+does not remove a previously created Blob Data Owner assignment when the template
+stops requesting it. Do not claim a redeployment revoked that role.
+Any removal must be separately approved for the exact owned assignment, scope
+and principal, after verifying Contributor access and unrelated/inherited grants.
+This source change performs no live role removal or other permission mutation.
+Prefer a new isolated account for the first approved native validation cell.
+
 ## Explicit operator publication target (issue #23)
 
 All maintained publication entrypoints accept `-SubscriptionId` and `-TenantId`.

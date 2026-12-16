@@ -9,6 +9,7 @@ param(
     [switch]$SkipProvision,
     [switch]$SkipPublish,
     [switch]$SkipValidation,
+    [switch]$ManualOnly,
     [switch]$RunSmokeTest,
     [string]$AccessToken
 )
@@ -25,6 +26,14 @@ function Get-VerifiedAzdSelection {
         throw 'The selected azd environment must match the explicit subscription and tenant.'
     }
     return $selected
+}
+
+if ($ManualOnly) {
+    $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
+    Assert-ManualAutomationMode -Mode $mode
+    if (-not $PlanOnly -and -not $SkipProvision) {
+        throw '-ManualOnly requires -SkipProvision for publication to a separately provisioned isolated Automation account.'
+    }
 }
 
 Initialize-PublishTarget -SubscriptionId $SubscriptionId -TenantId $TenantId
@@ -79,7 +88,7 @@ if (-not $SkipPublish) {
     if ([string]::IsNullOrWhiteSpace($resolvedResourceGroupName)) {
         throw 'ResourceGroupName could not be resolved after provisioning.'
     }
-    & (Join-Path $PSScriptRoot 'Publish-Deployment.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $resolvedResourceGroupName
+    & (Join-Path $PSScriptRoot 'Publish-Deployment.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $resolvedResourceGroupName -ManualOnly:$ManualOnly
 }
 
 if ($RunSmokeTest) {

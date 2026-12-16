@@ -19,7 +19,7 @@
       "evidence": [
         {
           "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
+          "sha256": "94056419e46e874edc58abac309f681ec0b08a7801b6933c87ad89c4d12b1016"
         },
         {
           "path": "infra/modules/role-assignments.bicep",
@@ -42,30 +42,7 @@
       "evidence": [
         {
           "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
-        },
-        {
-          "path": "infra/modules/role-assignments.bicep",
-          "sha256": "d4b00670ab4f2fe8d58dedd13e7f5c7f8b72ae934ea573abc58c271e6b29ff1d",
-          "documentationUrl": "https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/storage"
-        }
-      ]
-    },
-    {
-      "resource": "https://management.azure.com",
-      "kind": "azure-rbac",
-      "permission": "Storage Blob Data Owner",
-      "principal": "automation-managed-identity",
-      "phase": "runtime",
-      "feature": "automation",
-      "defaultEnabled": false,
-      "scope": "Wrapper storage account",
-      "rationale": "The root template enables this blob assignment on the shared storage account for the optional Automation compute path.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
+          "sha256": "94056419e46e874edc58abac309f681ec0b08a7801b6933c87ad89c4d12b1016"
         },
         {
           "path": "infra/modules/role-assignments.bicep",
@@ -88,7 +65,7 @@
       "evidence": [
         {
           "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
+          "sha256": "94056419e46e874edc58abac309f681ec0b08a7801b6933c87ad89c4d12b1016"
         },
         {
           "path": "infra/modules/role-assignments.bicep",
@@ -111,7 +88,7 @@
       "evidence": [
         {
           "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
+          "sha256": "94056419e46e874edc58abac309f681ec0b08a7801b6933c87ad89c4d12b1016"
         },
         {
           "path": "infra/modules/role-assignments.bicep",
@@ -134,7 +111,7 @@
       "evidence": [
         {
           "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
+          "sha256": "94056419e46e874edc58abac309f681ec0b08a7801b6933c87ad89c4d12b1016"
         },
         {
           "path": "infra/modules/role-assignments.bicep",
@@ -157,7 +134,7 @@
       "evidence": [
         {
           "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
+          "sha256": "94056419e46e874edc58abac309f681ec0b08a7801b6933c87ad89c4d12b1016"
         },
         {
           "path": "infra/modules/compute-functionapp.bicep",
@@ -180,7 +157,7 @@
       "evidence": [
         {
           "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
+          "sha256": "94056419e46e874edc58abac309f681ec0b08a7801b6933c87ad89c4d12b1016"
         },
         {
           "path": "infra/modules/role-assignments.bicep",
@@ -203,7 +180,7 @@
       "evidence": [
         {
           "path": "infra/main.bicep",
-          "sha256": "ee1d675edec5c44fe89f903b7e9cfa8133971253cb29f83b20f5619d4fae59c0"
+          "sha256": "94056419e46e874edc58abac309f681ec0b08a7801b6933c87ad89c4d12b1016"
         },
         {
           "path": "infra/modules/role-assignments.bicep",
