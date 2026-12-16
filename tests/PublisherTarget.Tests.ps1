@@ -1,0 +1,701 @@
+#Requires -Version 7.6
+Describe 'Actual publisher target boundaries' {
+BeforeAll {
+    $global:PublisherRealGetCommand = Microsoft.PowerShell.Core\Get-Command Get-Command -CommandType Cmdlet
+    $sourceRoot = Split-Path $PSScriptRoot -Parent
+    $script:root = Join-Path $TestDrive 'publisher-wrapper'
+    New-Item $root -ItemType Directory -Force | Out-Null
+    foreach($directory in @('scripts','contracts','vendor')) { Copy-Item (Join-Path $sourceRoot $directory) -Destination $root -Recurse }
+    $script:subscription = '11111111-1111-4111-8111-111111111111'
+    $script:tenant = '22222222-2222-4222-8222-222222222222'
+    $script:target = @{ SubscriptionId = $subscription; TenantId = $tenant }
+    $script:saved = @{}
+    foreach ($name in @('ASTRA_AZD_FIXTURE','SKIP_HOSTED_AUTH_SETUP','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOURCE_GROUP','COMPUTE_KIND','WEB_KIND','DASHBOARD_PACKAGE_MODE','computeKindResolved','webKindResolved','dashboardPackageModeResolved','CI','DEFENDER_REPORTING_PATH','DEFENDER_REPORTING_REPO','DEFENDER_REPORTING_REF')) {
+        $script:saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $null)
+    }
+    $env:CI = 'true'
+    $script:azdFixture = Join-Path $TestDrive 'azd-fixture'
+    New-Item $azdFixture -ItemType Directory | Out-Null
+    $env:ASTRA_AZD_FIXTURE = $azdFixture
+    $nativeScript = Join-Path $azdFixture 'azd-stub.ps1'
+    @'
+$root = $env:ASTRA_AZD_FIXTURE
+$call = $args -join ' '
+Add-Content -LiteralPath "$root/calls" -Value $call
+if (Test-Path "$root/failure") {
+    if ($call.StartsWith((Get-Content "$root/failure" -Raw).Trim())) { exit 29 }
+}
+if ($call -eq 'provision' -and (Test-Path -LiteralPath "$root/after-provision")) {
+    Copy-Item -LiteralPath "$root/after-provision" -Destination "$root/values" -Force
+}
+if ($call -in @('env get-values', 'env get-values --output json')) {
+    if (Test-Path -LiteralPath "$root/stderr") {
+        [Console]::Error.WriteLine((Get-Content -LiteralPath "$root/stderr" -Raw).TrimEnd())
+    }
+    Get-Content -LiteralPath "$root/values"
+}
+exit 0
+'@ | Set-Content -LiteralPath $nativeScript
+    if ($IsWindows) {
+        $script:nativeAzd = Join-Path $azdFixture 'azd.cmd'
+        '@pwsh -NoLogo -NoProfile -File "%~dp0azd-stub.ps1" %*' | Set-Content -LiteralPath $nativeAzd
+    }
+    else {
+        $script:nativeAzd = Join-Path $azdFixture 'azd'
+        @'
+#!/bin/sh
+exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
+'@ | Set-Content -LiteralPath $nativeAzd
+        chmod +x $nativeAzd
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to make the inert CLI executable.' }
+    }
+    Copy-Item (Join-Path $sourceRoot 'scripts/Validate-Repository.ps1') (Join-Path $root 'scripts/Validate-Repository.maintained.ps1')
+    $workflow = Get-Content (Join-Path $sourceRoot '.github/workflows/live-smoke.yml') -Raw
+    $configureMatch = [regex]::Match($workflow, '(?ms)^      - name: Configure azd environment\r?\n.*?^        run: \|\r?\n(?<body>.*?)^      - name: Deploy and smoke test')
+    if (-not $configureMatch.Success) { throw 'Could not locate the scheduled smoke configure step.' }
+    $configureBody = $configureMatch.Groups['body'].Value.Replace('${{ secrets.AZURE_CLIENT_ID }}', 'fixture-client').Replace('${{ secrets.AZURE_TENANT_ID }}', 'fixture-tenant')
+    $script:smokeConfigure = [scriptblock]::Create(($configureBody -replace '\$env:AZURE_[A-Z_]+', "'fixture-value'"))
+    function global:az {
+        $a = @($args); $global:LASTEXITCODE = 0
+        if ($global:pub.NativeAzFailure -and ($a -join ' ').StartsWith($global:pub.NativeAzFailure)) {
+            & $global:pub.NativeAzd @a
+            $global:LASTEXITCODE = $LASTEXITCODE
+            return
+        }
+        $global:pub.Cli.Add(($a -join ' '))
+        if ($a[0] -eq 'account' -and $a[1] -eq 'show') {
+            if ($a -notcontains '--subscription') { return @{ id='99999999-9999-4999-8999-999999999999'; tenantId='88888888-8888-4888-8888-888888888888'; environmentName='AzureCloud'; state='Enabled' } | ConvertTo-Json }
+            return @{ id=$global:pub.Subscription; tenantId=$global:pub.Tenant; environmentName='AzureCloud'; state='Enabled' } | ConvertTo-Json
+        }
+        if ($a[0] -eq 'account' -and $a[1] -eq 'get-access-token') {
+            if ($a -notcontains '--subscription' -and $a -notcontains '--tenant') { throw 'Unscoped token tripwire.' }
+            $global:pub.TokenRequests.Add(($a -join ' '))
+            $tokenSub = if ($global:pub.TokenMismatch) { '99999999-9999-4999-8999-999999999999' } else { $global:pub.Subscription }
+            $tokenTenant = if($global:pub.TokenTenantMismatch -or ($global:pub.GraphMismatch -and $a -contains '--tenant')){'99999999-9999-4999-8999-999999999999'}else{$global:pub.Tenant}
+            return @{ accessToken='fixture-not-a-credential'; subscription=$tokenSub; tenant=$tokenTenant; expiresOn=[datetime]::UtcNow.AddHours(1).ToString('o') } | ConvertTo-Json
+        }
+        if ($a[0] -eq 'resource' -and $a[1] -eq 'list') {
+            if ($a -notcontains '--subscription') { throw 'Unscoped discovery tripwire.' }
+            $type=$a[[array]::IndexOf($a,'--resource-type')+1]
+            $name=switch($type){'Microsoft.Web/sites'{'fn'} 'Microsoft.Automation/automationAccounts'{'aa'} 'Microsoft.App/containerApps'{'ca'} 'Microsoft.Storage/storageAccounts'{'reportstore'} default {throw 'Unexpected resource type'}}
+            return ConvertTo-Json -InputObject @($name)
+        }
+        if ($a[0] -eq 'resource' -and $a[1] -eq 'show') {
+            if ($a -notcontains '--subscription') { throw 'Ambient resource tripwire.' }
+            $name=$a[[array]::IndexOf($a,'--name')+1]; $type=$a[[array]::IndexOf($a,'--resource-type')+1]
+            $id="/subscriptions/$($global:pub.Subscription)/resourceGroups/rg/providers/$type/$name"
+            if($global:pub.ResourceMismatch -and (-not $global:pub.ResourceMismatchType -or $type -eq $global:pub.ResourceMismatchType)){$id=$id.Replace('/rg/','/other/')}
+            return @{id=$id;location='westus';deploymentContainerUrl='https://reportstore.blob.core.windows.net/packages'; fqdn=$global:pub.Fqdn;provisioningState='Succeeded';properties=@{primaryEndpoints=@{blob=$global:pub.BlobEndpoint}}} | ConvertTo-Json -Depth 5
+        }
+        if (($a[0] -eq 'storage' -and $a[1] -eq 'blob') -or ($a[0] -eq 'deployment' -and $a[2] -eq 'create')) {
+            if ($a -notcontains '--subscription') { throw 'Unscoped mutation tripwire.' }
+            $global:pub.Writes.Add(($a -join ' '))
+            if ($a -contains 'generate-sas') {
+                $global:LASTEXITCODE = $global:pub.SasExitCode
+                return $global:pub.PackageSas
+            }
+            if ($a[0] -eq 'deployment' -and $global:pub.ObserveOneDeploy) {
+                $template = $a[[array]::IndexOf($a, '--template-file') + 1]
+                $parameters = $a[[array]::IndexOf($a, '--parameters') + 1].Substring(1)
+                $global:pub.OneDeployDirectory = Split-Path $parameters -Parent
+                $global:pub.OneDeployTemplate = Get-Content -LiteralPath $template -Raw
+                if (-not $IsWindows) {
+                    $global:pub.OneDeployDirectoryMode = [IO.File]::GetUnixFileMode($global:pub.OneDeployDirectory)
+                }
+                $packageUri = (Get-Content -LiteralPath $parameters -Raw | ConvertFrom-Json).parameters.packageUri.value
+                $global:pub.OneDeployInput = $packageUri
+                $global:pub.OneDeployAttempts++
+                $global:LASTEXITCODE = if ($global:pub.OneDeployAttempts -le $global:pub.OneDeployFailures) { $global:pub.OneDeployExitCode } else { 0 }
+                return @($global:pub.OneDeployDiagnostic, "Fixture provider diagnostic: $packageUri", "Fixture encoded diagnostic: sig%3Dfixture%2Bprivate%2Fsignature", 'Fixture decoded signature: fixture+private/signature')
+            }
+            return
+        }
+        throw "Unexpected CLI tripwire: $($a -join ' ')"
+    }
+    function global:Invoke-RestMethod {
+        param($Uri,$Method,$Headers,$MaximumRedirection,$TimeoutSec,$Body)
+        if ($Uri -match '/subscriptions/[^/?]+\?api-version=2022-12-01$' -and $Method -eq 'Get') {
+            $global:pub.Reads++
+            if($global:pub.ReadFailure){throw 'Fixture fresh read failure'}
+            if($global:pub.Malformed){return 'not an object'}
+            $state=if($global:pub.Writes.Count -ge $global:pub.DisableAfter){'Disabled'}else{$global:pub.State}
+            return @{id="/subscriptions/$($global:pub.ArmSubscription)";subscriptionId=$global:pub.ArmSubscription;tenantId=$global:pub.ArmTenant;state=$state}
+        }
+        if($Method -ne 'Get'){$global:pub.Writes.Add("HTTP $Method $Uri");return @{}}
+        if($Uri -match 'jobSchedules'){return [pscustomobject]@{value=@()}}
+        return @{properties=@{provisioningState='Succeeded'}}
+    }
+    function global:Invoke-WebRequest {
+        param($Uri,$Method,$Headers,$MaximumRedirection,$TimeoutSec,$Body,$ContentType,$InFile,$UseBasicParsing,$SkipHttpErrorCheck)
+        if ($Method -eq 'Head') {
+            $global:pub.BlobReads++
+            if (-not $global:pub.AllowBlobRead -or $Uri -notlike 'https://reportstore.blob.core.windows.net/dashboards/*' -or
+                $Headers.Authorization -ne 'Bearer fixture-not-a-credential' -or $MaximumRedirection -ne 0) {
+                throw 'Unexpected smoke data dispatch.'
+            }
+            return @{StatusCode=200; Headers=@{'Content-Length'=@('1')}}
+        }
+        if($Method -ne 'Get'){$global:pub.Writes.Add("HTTP $Method $Uri")}
+        $value = if($Uri -match '/authConfigs/'){@{properties=@{platform=@{enabled=$false};identityProviders=$null}}}
+            elseif($Uri -match '/applications' -and $Method -eq 'GET'){@{value=@()}}
+            elseif($Uri -match '/servicePrincipals\?' -and $Uri -match '00000003'){@{value=@(@{id='graph-sp'})}}
+            elseif($Uri -match '/servicePrincipals\?' -or $Uri -match '/oauth2PermissionGrants\?' -or $Uri -match '/appRoleAssignedTo\?'){@{value=@()}}
+            elseif($Uri -match '/applications'){@{id='app';appId='33333333-3333-4333-8333-333333333333'}}
+            elseif($Uri -match '/servicePrincipals'){@{id='sp';appId='33333333-3333-4333-8333-333333333333'}}
+            else{@{}}
+        return @{StatusCode=200;Content=($value|ConvertTo-Json -Depth 10)}
+    }
+}
+BeforeEach {
+    Mock Get-Command -MockWith { if ($Name -eq 'azd') { if ($global:pub.UseNativeAzd) { return @{Source=$global:pub.NativeAzd} }; return $null }; & $global:PublisherRealGetCommand -Name $Name -ErrorAction SilentlyContinue }
+    $global:pub = @{Subscription=$subscription;Tenant=$tenant;State='Enabled';Reads=0;DisableAfter=[int]::MaxValue;ReadFailure=$false;Malformed=$false;TokenMismatch=$false;TokenTenantMismatch=$false;GraphMismatch=$false;ArmSubscription=$subscription;ArmTenant=$tenant;ResourceMismatch=$false;ResourceMismatchType='';Cli=[Collections.Generic.List[string]]::new();Writes=[Collections.Generic.List[string]]::new();TokenRequests=[Collections.Generic.List[string]]::new()}
+    $global:pub.UseNativeAzd = $false
+    $global:pub.NativeAzFailure = $null
+    $global:pub.NativeAzd = $nativeAzd
+    $global:pub.PackageSas = 'sp=r&sig=fixture-sas'
+    $global:pub.SasExitCode = 0
+    $global:pub.OneDeployAttempts = 0
+    $global:pub.OneDeployFailures = 0
+    $global:pub.OneDeployDiagnostic = ''
+    $global:pub.ObserveOneDeploy = $false
+    $global:pub.OneDeployExitCode = 0
+    $global:pub.AllowBlobRead = $false
+    $global:pub.BlobReads = 0
+    $global:pub.Fqdn = 'ca.fixture.westus.azurecontainerapps.io'
+    $global:pub.BlobEndpoint = 'https://reportstore.blob.core.windows.net/'
+    Remove-Item "$azdFixture/calls", "$azdFixture/failure", "$azdFixture/stderr", "$azdFixture/after-provision" -ErrorAction SilentlyContinue
+    Set-Content "$azdFixture/values" -Value '{}'
+    $env:SKIP_HOSTED_AUTH_SETUP = $null
+    $env:AZURE_RESOURCE_GROUP = $null
+    $env:COMPUTE_KIND='functionapp';$env:WEB_KIND='none';$env:DASHBOARD_PACKAGE_MODE='auto'
+    foreach($name in @('computeKindResolved','webKindResolved','dashboardPackageModeResolved')){[Environment]::SetEnvironmentVariable($name,$null)}
+}
+AfterAll {
+    foreach($name in $script:saved.Keys){[Environment]::SetEnvironmentVariable($name,$script:saved[$name])}
+    Remove-Item Function:/az,Function:/Invoke-RestMethod,Function:/Invoke-WebRequest
+    Remove-Variable pub,PublisherRealGetCommand -Scope Global
+}
+    It 'rejects invalid target before writes for <Entry> (<Failure>)' -ForEach @(
+        foreach($entry in @('Publish-FunctionAppPackage','Publish-AutomationRunbook','Publish-TemplateAssets','Publish-HostedSurface','Set-HostedSurfaceAuth','Publish-Deployment','Deploy')) {
+            foreach($failure in @('Missing','MalformedId','WrongSubscription','WrongTenant','Disabled','MissingState','FailedRead','MalformedRead','TokenMismatch','TokenTenantMismatch','ArmSubscriptionMismatch','ArmTenantMismatch')) { @{Entry=$entry;Failure=$failure} }
+        }
+    ) {
+        $parameters=@{}+$target
+        switch($Failure){
+            Missing {$parameters=@{SubscriptionId='';TenantId=''}}
+            MalformedId {$parameters.SubscriptionId='not-a-guid'}
+            WrongSubscription {$global:pub.Subscription='99999999-9999-4999-8999-999999999999'}
+            WrongTenant {$global:pub.Tenant='99999999-9999-4999-8999-999999999999'}
+            Disabled {$global:pub.State='Disabled'}
+            MissingState {$global:pub.State=$null}
+            FailedRead {$global:pub.ReadFailure=$true}
+            MalformedRead {$global:pub.Malformed=$true}
+            TokenMismatch {$global:pub.TokenMismatch=$true}
+            TokenTenantMismatch {$global:pub.TokenTenantMismatch=$true}
+            ArmSubscriptionMismatch {$global:pub.ArmSubscription='99999999-9999-4999-8999-999999999999'}
+            ArmTenantMismatch {$global:pub.ArmTenant='99999999-9999-4999-8999-999999999999'}
+        }
+        switch($Entry){
+            Publish-FunctionAppPackage {$parameters.ResourceGroupName='rg';$parameters.FunctionAppName='fn'}
+            Publish-AutomationRunbook {$parameters.ResourceGroupName='rg';$parameters.AutomationAccountName='aa';$parameters.StorageAccountName='reportstore'}
+            Publish-TemplateAssets {$parameters.StorageAccountName='reportstore';$parameters.ResourceGroupName='rg'}
+            Publish-HostedSurface {$parameters.ResourceGroupName='rg';$parameters.ContainerAppName='ca';$parameters.StorageAccountName='reportstore';$env:WEB_KIND='containerapp'}
+            Set-HostedSurfaceAuth {$parameters.ResourceGroupName='rg';$parameters.ContainerAppName='ca'}
+            Publish-Deployment {$parameters.ResourceGroupName='rg';$parameters.FunctionAppName='fn';$parameters.StorageAccountName='reportstore'}
+            Deploy {$parameters.SkipValidation=$true}
+        }
+        { & (Join-Path $root "scripts/$Entry.ps1") @parameters | Out-Null } | Should -Throw $(if($Failure -in @('Missing','MalformedId')){'*explicit*'}else{'*Enabled*'})
+        $global:pub.Writes.Count | Should -Be 0
+        @($global:pub.Cli | Where-Object {$_ -match '^(login|account set)' }).Count | Should -Be 0
+    }
+    It 'publishes Function with explicit target regardless of unrelated global default' {
+        & "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish | Out-Null
+        $global:pub.Writes.Count | Should -Be 3
+        foreach($write in $global:pub.Writes){$write | Should -Match "--subscription $subscription"}
+        @($global:pub.Cli | Where-Object {$_ -match '^account set'}).Count | Should -Be 0
+        (az account show | ConvertFrom-Json).id | Should -Be '99999999-9999-4999-8999-999999999999'
+    }
+    It 'protects the OneDeploy SAS and removes staging after exit <ExitCode>' -ForEach @( @{ ExitCode = 0 }, @{ ExitCode = 17 } ) {
+        $global:pub.ObserveOneDeploy = $true
+        $global:pub.OneDeployExitCode = $ExitCode
+        $global:pub.OneDeployFailures = if ($ExitCode -eq 0) { 0 } else { 1 }
+        $global:pub.PackageSas = 'sp=r&sig=fixture%2Bprivate%2Fsignature'
+        $output = [Collections.Generic.List[object]]::new()
+        $publish = {
+            & "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish |
+                ForEach-Object { $output.Add($_) }
+        }
+        if ($ExitCode -eq 0) { & $publish } else { $publish | Should -Throw '*OneDeploy failed*' }
+
+        $global:pub.OneDeployInput | Should -BeExactly 'https://reportstore.blob.core.windows.net/packages/released-package.zip?sp=r&sig=fixture%2Bprivate%2Fsignature'
+        $global:pub.OneDeployTemplate | Should -Match '(?m)^@secure\(\)\s+param packageUri string\r?$'
+        if (-not $IsWindows) {
+            $global:pub.OneDeployDirectoryMode | Should -Be ([IO.UnixFileMode]448)
+        }
+        $diagnostics = $output | Out-String
+        $diagnostics | Should -Match 'Fixture provider diagnostic:'
+        $diagnostics | Should -Match 'Fixture encoded diagnostic: sig=\[redacted\]'
+        $diagnostics | Should -Not -Match 'fixture%2Bprivate%2Fsignature|fixture\+private/signature'
+        $global:pub.OneDeployDirectory | Should -Not -Exist
+    }
+    It 'keeps failed SAS generation output out of diagnostics and skips OneDeploy' {
+        $global:pub.PackageSas = 'provider failure containing sp=r&sig=fixture-do-not-echo'
+        $global:pub.SasExitCode = 19
+        $failure = $null
+        try {
+            & "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish | Out-Null
+        }
+        catch { $failure = $_.Exception.Message }
+        $failure | Should -Match 'Generating a read-only SAS.*19'
+        $failure | Should -Not -Match 'fixture-do-not-echo'
+        $global:pub.Writes | Should -HaveCount 2
+        ($global:pub.Writes -join ' ') | Should -Not -Match 'deployment group create'
+    }
+    It 'preserves classified deployment retries through <Outcome>' -ForEach @(
+        @{ Outcome = 'success'; Diagnostic = 'BadGatewayConnection'; Failures = 1; Attempts = 2 }
+        @{ Outcome = 'exhaustion'; Diagnostic = 'InaccessibleStorageException'; Failures = 5; Attempts = 5 }
+    ) {
+        Mock Start-Sleep { }
+        $global:pub.ObserveOneDeploy = $true
+        $global:pub.OneDeployExitCode = 17
+        $global:pub.OneDeployFailures = $Failures
+        $global:pub.OneDeployDiagnostic = $Diagnostic
+        $publish = {
+            & "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish | Out-Null
+        }
+        if ($Outcome -eq 'success') { & $publish }
+        else { $publish | Should -Throw '*attempt 5/5*' }
+        $global:pub.OneDeployAttempts | Should -Be $Attempts
+        Should -Invoke Start-Sleep -Times ($Attempts - 1) -Exactly
+        $global:pub.OneDeployDirectory | Should -Not -Exist
+    }
+    It 'rejects a wrong resource binding before the first write' {
+        $global:pub.ResourceMismatch=$true
+        {& "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish | Out-Null} | Should -Throw '*resource binding*'
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'rejects selected resource mismatch before orchestration or hosted template writes' -ForEach @(@{Entry='Publish-Deployment';Kind='functionapp'},@{Entry='Publish-Deployment';Kind='automation'},@{Entry='Publish-HostedSurface';Kind='functionapp'}) {
+        $global:pub.ResourceMismatch=$true
+        $env:COMPUTE_KIND=$Kind
+        $global:pub.ResourceMismatchType=if($Entry -eq 'Publish-HostedSurface'){'Microsoft.App/containerApps'}elseif($Kind -eq 'automation'){'Microsoft.Automation/automationAccounts'}else{'Microsoft.Web/sites'}
+        $env:WEB_KIND='containerapp'
+        $parameters=@{}+$target
+        $parameters.ResourceGroupName='rg';$parameters.ContainerAppName='ca';$parameters.StorageAccountName='reportstore'
+        if($Entry -eq 'Publish-Deployment'){$parameters.FunctionAppName='fn';$parameters.AutomationAccountName='aa'}
+        {& "$root/scripts/$Entry.ps1" @parameters | Out-Null} | Should -Throw '*resource binding*'
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'stops Function after one write if fresh state becomes Disabled' {
+        $global:pub.DisableAfter=1
+        {& "$root/scripts/Publish-FunctionAppPackage.ps1" @target -ResourceGroupName rg -FunctionAppName fn -SkipTemplatePublish | Out-Null} | Should -Throw '*Enabled*'
+        $global:pub.Writes.Count | Should -Be 1
+    }
+    It 'publishes Automation through bound shared tokens' {
+        & "$root/scripts/Publish-AutomationRunbook.ps1" @target -ResourceGroupName rg -AutomationAccountName aa -StorageAccountName reportstore -SkipTemplatePublish | Out-Null
+        $global:pub.Writes.Count | Should -BeGreaterThan 8
+        foreach($write in $global:pub.Writes){$write | Should -Match "/subscriptions/$subscription/"}
+    }
+    It 'stops Automation after one mutation even with a cached token' {
+        $global:pub.DisableAfter=1
+        {& "$root/scripts/Publish-AutomationRunbook.ps1" @target -ResourceGroupName rg -AutomationAccountName aa -StorageAccountName reportstore -SkipTemplatePublish | Out-Null} | Should -Throw '*Enabled*'
+        $global:pub.Writes.Count | Should -Be 1
+    }
+    It 'publishes template files using the maintained bound path and stops on state change' {
+        $templates=Join-Path $TestDrive templates;New-Item $templates -ItemType Directory -Force|Out-Null
+        'one'|Set-Content "$templates/one.html";'two'|Set-Content "$templates/two.html"
+        $global:pub.DisableAfter=1
+        {& "$root/scripts/Publish-TemplateAssets.ps1" @target -ResourceGroupName rg -StorageAccountName reportstore -TemplatesPath $templates | Out-Null} | Should -Throw '*Enabled*'
+        $global:pub.Writes.Count | Should -Be 1
+    }
+    It 'propagates explicit selectors through hosted orchestration and auth planning without uploads' {
+        $env:WEB_KIND='containerapp'
+        $result=& "$root/scripts/Publish-Deployment.ps1" @target -ResourceGroupName rg -FunctionAppName fn -ContainerAppName ca -StorageAccountName reportstore -PlanOnly
+        $result.HostedSurfacePlan.AuthManagementMode | Should -Be 'Managed'
+        $global:pub.Writes.Count | Should -Be 0
+        $global:pub.Reads | Should -BeGreaterThan 4
+    }
+    It 'uses a tenant-bound Graph token for actual hosted auth mutations' {
+        & "$root/scripts/Set-HostedSurfaceAuth.ps1" @target -ResourceGroupName rg -ContainerAppName ca | Out-Null
+        $global:pub.Writes.Count | Should -BeGreaterThan 3
+        @($global:pub.TokenRequests | Where-Object {$_ -match "--resource https://graph.microsoft.com --output json --only-show-errors --tenant $tenant"}).Count | Should -BeGreaterThan 0
+    }
+    It 'rejects mismatched Graph tenant metadata before hosted auth mutation' {
+        $global:pub.GraphMismatch=$true
+        {& "$root/scripts/Set-HostedSurfaceAuth.ps1" @target -ResourceGroupName rg -ContainerAppName ca | Out-Null} | Should -Throw '*matching the explicit Azure target*'
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'stops hosted auth after the first mutation when subscription state changes' {
+        $global:pub.DisableAfter=1
+        {& "$root/scripts/Set-HostedSurfaceAuth.ps1" @target -ResourceGroupName rg -ContainerAppName ca | Out-Null} | Should -Throw '*Enabled*'
+        $global:pub.Writes.Count | Should -Be 1
+    }
+    It 'keeps BuildOnly and fully specified non-hosted planning authentication-free' {
+        & "$root/scripts/Publish-FunctionAppPackage.ps1" -BuildOnly | Out-Null
+        & "$root/scripts/Publish-AutomationRunbook.ps1" -BuildOnly | Out-Null
+        & "$root/scripts/Publish-Deployment.ps1" -ResourceGroupName rg -FunctionAppName fn -StorageAccountName reportstore -PlanOnly | Out-Null
+        $global:pub.Cli.Count | Should -Be 0
+        $global:pub.Reads | Should -Be 0
+    }
+    It 'runs the complete non-hosted orchestration for <Kind>' -ForEach @(@{Kind='functionapp'},@{Kind='automation'}) {
+        $env:COMPUTE_KIND=$Kind
+        $result=& "$root/scripts/Publish-Deployment.ps1" @target -ResourceGroupName rg -FunctionAppName fn -AutomationAccountName aa -StorageAccountName reportstore
+        $result.TemplatePublish.PublisherContract | Should -Be 'build-layer-v1'
+        $global:pub.Writes.Count | Should -BeGreaterThan 3
+    }
+    It 'runs Deploy publication with explicit selectors without requiring provision tooling' {
+        & "$root/scripts/Deploy.ps1" @target -ResourceGroupName rg -SkipValidation -SkipProvision | Out-Null
+        $global:pub.Writes.Count | Should -BeGreaterThan 3
+    }
+    It 'refuses a changed azd selection before <Operation>' -ForEach @(
+        @{ Operation = 'preview'; Preview = $true }
+        @{ Operation = 'provision'; Preview = $false }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
+        $validation = Join-Path $root 'scripts/Validate-Repository.ps1'
+        @'
+param([switch]$ValidateAllUpstreamContracts)
+Set-Content "$env:ASTRA_AZD_FIXTURE/values" 'AZURE_SUBSCRIPTION_ID=99999999-9999-4999-8999-999999999999'
+'@ | Set-Content $validation
+        Set-Alias azd $nativeAzd
+        try {
+            { & "$root/scripts/Deploy.ps1" -PlanOnly:$Preview -SkipPublish | Out-Null } |
+                Should -Throw '*selected azd environment must match*'
+            (Get-Content "$azdFixture/calls") | Should -Be @('env get-values', 'env get-values --output json')
+        }
+        finally {
+            Copy-Item "$root/scripts/Validate-Repository.maintained.ps1" $validation -Force
+        }
+    }
+    It 'stops before provisioning on <Kind>' -ForEach @(
+        @{ Kind = 'duplicate selected environment settings'; Expected = '*duplicate environment entries*' }
+        @{ Kind = 'selected environment data present only on stderr'; Expected = '*empty stdout*' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        $settings = @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
+        if ($Kind -eq 'duplicate selected environment settings') {
+            Set-Content "$azdFixture/values" -Value ($settings + "AZURE_TENANT_ID=$tenant")
+        }
+        else {
+            Set-Content "$azdFixture/values" -Value ''
+            Set-Content "$azdFixture/stderr" -Value $settings
+        }
+        Set-Alias azd $nativeAzd
+        { & "$root/scripts/Deploy.ps1" @target -SkipValidation -SkipPublish | Out-Null } |
+            Should -Throw $Expected
+        @(Get-Content "$azdFixture/calls") | Should -HaveCount 1
+    }
+    It 'allows the freshly matched <Operation> old control' -ForEach @(
+        @{ Operation = 'preview'; Preview = $true; Call = 'provision --preview' }
+        @{ Operation = 'provision'; Preview = $false; Call = 'provision' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
+        Set-Alias azd $nativeAzd
+        & "$root/scripts/Deploy.ps1" -PlanOnly:$Preview -SkipValidation -SkipPublish | Out-Null
+        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values', 'env get-values --output json', $Call)
+    }
+    It 'rejects <Selection> resource group before <Operation> with an explicit target group' -ForEach @(
+        @{ Operation = 'preview'; Preview = $true; Selection = 'a different'; Group = 'other-rg' }
+        @{ Operation = 'provision'; Preview = $false; Selection = 'a different'; Group = 'other-rg' }
+        @{ Operation = 'preview'; Preview = $true; Selection = 'an unset'; Group = '' }
+        @{ Operation = 'provision'; Preview = $false; Selection = 'an unset'; Group = '' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant", "AZURE_RESOURCE_GROUP=$Group")
+        Set-Alias azd $nativeAzd
+        { & "$root/scripts/Deploy.ps1" @target -ResourceGroupName 'approved-rg' -PlanOnly:$Preview -SkipValidation -SkipPublish | Out-Null } |
+            Should -Throw '*selected azd resource group must match*'
+        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+    It 'allows the freshly matched explicit resource group before <Operation>' -ForEach @(
+        @{ Operation = 'preview'; Preview = $true; Call = 'provision --preview' }
+        @{ Operation = 'provision'; Preview = $false; Call = 'provision' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant", 'AZURE_RESOURCE_GROUP=APPROVED-RG')
+        Set-Alias azd $nativeAzd
+        & "$root/scripts/Deploy.ps1" @target -ResourceGroupName 'approved-rg' -PlanOnly:$Preview -SkipValidation -SkipPublish | Out-Null
+        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json', $Call)
+    }
+    It 'publishes to the implicit resource group created by provisioning' {
+        $global:pub.UseNativeAzd = $true
+        $selection = @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
+        Set-Content "$azdFixture/values" $selection
+        Set-Content "$azdFixture/after-provision" ($selection + 'AZURE_RESOURCE_GROUP=rg')
+        Set-Alias azd $nativeAzd
+        $result = & "$root/scripts/Deploy.ps1" @target -SkipValidation
+        $result.ResourceGroupName | Should -BeExactly 'rg'
+        @($global:pub.Writes -match "^deployment group create --subscription $subscription --resource-group rg --name onedeploy-fn-1 ").Count | Should -Be 1
+    }
+    It 'rejects a changed azd target after provisioning before publication' {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
+        Set-Content "$azdFixture/after-provision" @('AZURE_SUBSCRIPTION_ID=99999999-9999-4999-8999-999999999999', "AZURE_TENANT_ID=$tenant", 'AZURE_RESOURCE_GROUP=rg')
+        Set-Alias azd $nativeAzd
+        { & "$root/scripts/Deploy.ps1" @target -SkipValidation | Out-Null } |
+            Should -Throw '*selected azd environment must match*'
+        $global:pub.Writes | Should -BeNullOrEmpty
+    }
+    It 'rejects <Fault> with <Selection> smoke resources before any smoke dispatch' -ForEach @(
+        foreach ($selection in @('explicit', 'discovered')) {
+            foreach ($fault in @('storage ID', 'storage endpoint', 'app ID', 'app endpoint', 'app name', 'app port')) {
+                @{ Fault = $fault; Selection = $selection }
+            }
+        }
+    ) {
+        $env:WEB_KIND = 'containerapp'
+        switch ($Fault) {
+            'storage ID' { $global:pub.ResourceMismatch = $true; $global:pub.ResourceMismatchType = 'Microsoft.Storage/storageAccounts' }
+            'storage endpoint' { $global:pub.BlobEndpoint = 'https://other.blob.core.windows.net/' }
+            'app ID' { $global:pub.ResourceMismatch = $true; $global:pub.ResourceMismatchType = 'Microsoft.App/containerApps' }
+            'app endpoint' { $global:pub.Fqdn = 'ca.fixture.azurecontainerapps.io.example.test' }
+            'app name' { $global:pub.Fqdn = 'other.fixture.westus.azurecontainerapps.io' }
+            'app port' { $global:pub.Fqdn = 'ca.fixture.westus.azurecontainerapps.io:444' }
+        }
+        $expected = if ($Fault.EndsWith('ID')) { '*resource binding*' } else { '*endpoint*' }
+        $names = if ($Selection -eq 'explicit') { @{StorageAccountName='reportstore'; ContainerAppName='ca'} } else { @{} }
+        { & "$root/scripts/Test-LiveDeployment.ps1" @target @names -ResourceGroupName rg -AccessToken 'inert-caller-marker' -MaxAttempts 1 | Out-Null } |
+            Should -Throw $expected
+        $global:pub.BlobReads | Should -Be 0
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'keeps the verified self-contained smoke route working in inert stubs' {
+        $global:pub.AllowBlobRead = $true
+        $result = & "$root/scripts/Test-LiveDeployment.ps1" @target -ResourceGroupName rg -MaxAttempts 1
+        $result.StorageAccountName | Should -Be 'reportstore'
+        $global:pub.BlobReads | Should -Be 1
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'keeps raw azd Automation, web, package and auth choices when applying defaults' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $env:WEB_KIND = $env:DASHBOARD_PACKAGE_MODE = $null
+        Set-Content "$azdFixture/values" @('COMPUTE_KIND=automation','WEB_KIND=none','DASHBOARD_PACKAGE_MODE=selfcontained','SKIP_HOSTED_AUTH_SETUP=true')
+        $result = & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Select-Object -Last 1
+        $result.ComputeKind | Should -Be 'automation'
+        $result.WebKind | Should -Be 'none'
+        $result.RequestedPackageMode | Should -Be 'selfcontained'
+        $result.SkipHostedAuthSetup | Should -BeTrue
+        (Get-Content "$azdFixture/calls") -join ' ' | Should -Not -Match 'env set (COMPUTE_KIND|WEB_KIND|DASHBOARD_PACKAGE_MODE|SKIP_HOSTED_AUTH_SETUP)'
+        $plan = & "$root/scripts/Publish-Deployment.ps1" -ResourceGroupName rg -AutomationAccountName aa -StorageAccountName reportstore -PlanOnly
+        $plan.ComputeKind | Should -Be 'automation'
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'selects the configured hosted dual package and skips managed auth from raw azd values' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $env:WEB_KIND = $env:DASHBOARD_PACKAGE_MODE = $null
+        Set-Content "$azdFixture/values" @('COMPUTE_KIND=functionapp','WEB_KIND=containerapp','DASHBOARD_PACKAGE_MODE=dual','SKIP_HOSTED_AUTH_SETUP=true')
+        $plan = & "$root/scripts/Publish-Deployment.ps1" @target -ResourceGroupName rg -FunctionAppName fn -ContainerAppName ca -StorageAccountName reportstore -PlanOnly
+        $plan.ComputeKind | Should -Be 'functionapp'
+        $plan.WebKind | Should -Be 'containerapp'
+        $plan.EffectivePackageMode | Should -Be 'dual'
+        $plan.SkipAuthSetup | Should -BeTrue
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'rejects the <Helper> template helper before any publication' -ForEach @(
+        @{ Helper = 'missing'; Expected = '*template-state helper is missing*' }
+        @{ Helper = 'incomplete'; Expected = "*must define 'Get-DashboardTemplatePublishState'*" }
+    ) {
+        $isolated = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        New-Item $isolated -ItemType Directory | Out-Null
+        Copy-Item "$root/scripts", "$root/contracts", "$root/vendor" -Destination $isolated -Recurse
+        $source = & "$isolated/scripts/Resolve-UpstreamRepo.ps1"
+        # Keep the real extracted archive fixture without re-extracting the file being tested.
+        @"
+param([string]`$RepositoryUrl, [string]`$Ref, [string]`$RepositoryPath)
+[pscustomobject]@{ ResolvedPath = '$($source.ResolvedPath)'; Commit = '$($source.Commit)' }
+"@ | Set-Content "$isolated/scripts/Resolve-UpstreamRepo.ps1"
+        $helperPath = Join-Path $source.ResolvedPath 'build/private/DashboardTemplatePublishTools.ps1'
+        if ($Helper -eq 'missing') {
+            Remove-Item -LiteralPath $helperPath
+        }
+        else {
+            Set-Content $helperPath 'function Resolve-DashboardTemplatesPath { throw "Incomplete helper should never run." }'
+        }
+        { & "$isolated/scripts/Publish-TemplateAssets.ps1" @target -ResourceGroupName rg -StorageAccountName reportstore | Out-Null } |
+            Should -Throw $Expected
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'preserves explicit, process-resolved, azd-resolved and process-raw precedence' {
+        $global:pub.UseNativeAzd = $true
+        Set-Content "$azdFixture/values" @('COMPUTE_KIND=automation','computeKindResolved=automation','webKindResolved=containerapp','DASHBOARD_PACKAGE_MODE=dual')
+        $env:computeKindResolved = 'functionapp'
+        $env:DASHBOARD_PACKAGE_MODE = 'selfcontained'
+        $mode = & "$root/scripts/Get-DeploymentMode.ps1" -ComputeKind automation
+        $mode.ComputeKind | Should -Be 'automation'
+        $mode.WebKind | Should -Be 'containerapp'
+        $mode.RequestedPackageMode | Should -Be 'selfcontained'
+        $result = & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults | Select-Object -Last 1
+        $result.ComputeKind | Should -Be 'functionapp'
+        $result.WebKind | Should -Be 'containerapp'
+    }
+    It 'requires a successful native read before any persistent default write even with a prior cache' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        . "$root/scripts/Common-AzurePublish.ps1"
+        Set-Content "$azdFixture/values" 'COMPUTE_KIND=automation'
+        (Get-AzdEnvironmentValues -Refresh)['COMPUTE_KIND'] | Should -Be 'automation'
+        Set-Content "$azdFixture/failure" 'env get-values'
+        { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Out-Null } |
+            Should -Throw '*azd env get-values failed with exit code 29*'
+        $env:COMPUTE_KIND | Should -BeNullOrEmpty
+        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values', 'env get-values --output json')
+    }
+
+    It 'rejects <Kind> azd readback without any persistent default write' -ForEach @(
+        @{ Kind = 'empty stdout'; Value = ''; Expected = '*empty stdout*' }
+        @{ Kind = 'malformed JSON'; Value = '{"COMPUTE_KIND":'; Expected = '*malformed JSON*' }
+        @{ Kind = 'wrong JSON shape'; Value = '[]'; Expected = '*malformed key=value*' }
+        @{ Kind = 'mixed key=value and diagnostics'; Value = @('COMPUTE_KIND=automation', 'unexpected diagnostic'); Expected = '*malformed key=value*' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/values" -Value $Value
+        { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Out-Null } | Should -Throw $Expected
+        $env:COMPUTE_KIND | Should -BeNullOrEmpty
+        @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+
+    It 'rejects <Kind> before any persistent default write' -ForEach @(
+        @{ Kind = 'duplicate literal JSON names'; Value = '{"COMPUTE_KIND":"functionapp","COMPUTE_KIND":"automation"}' }
+        @{ Kind = 'duplicate escaped JSON names'; Value = '{"COMPUTE_KIND":"functionapp","COMPUTE_\u004bIND":"automation"}' }
+        @{ Kind = 'duplicate case variant JSON names'; Value = '{"COMPUTE_KIND":"functionapp","compute_kind":"automation"}' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/values" -Value $Value
+        { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Out-Null } |
+            Should -Throw '*invalid environment entries*'
+        $env:COMPUTE_KIND | Should -BeNullOrEmpty
+        @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+
+    It 'preserves ISO-formatted JSON strings as environment text' {
+        $global:pub.UseNativeAzd = $true
+        $timestamp = '2026-12-15T10:30:00Z'
+        Set-Content "$azdFixture/values" -Value ('{"PROOF_TIMESTAMP":"' + $timestamp + '"}')
+        . "$root/scripts/Common-AzurePublish.ps1"
+        (Get-AzdEnvironmentValues -RequireSuccessfulRead)['PROOF_TIMESTAMP'] | Should -BeExactly $timestamp
+        @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+
+    It 'rejects structured stderr alone without writing any defaults' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/values" -Value ''
+        Set-Content "$azdFixture/stderr" -Value '{}'
+        { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Out-Null } |
+            Should -Throw '*empty stdout*'
+        $env:COMPUTE_KIND | Should -BeNullOrEmpty
+        @(Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json')
+    }
+
+    It 'keeps configured azd stdout when the CLI also emits stderr diagnostics' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/values" -Value '{"COMPUTE_KIND":"automation","WEB_KIND":"none","DASHBOARD_PACKAGE_MODE":"selfcontained"}'
+        Set-Content "$azdFixture/stderr" -Value 'fixture diagnostic'
+        $result = & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Select-Object -Last 1
+        $result.ComputeKind | Should -Be 'automation'
+        (Get-Content "$azdFixture/calls") -join ' ' | Should -Not -Match 'env set COMPUTE_KIND'
+    }
+
+    It 'persists defaults after a successful empty JSON object readback' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/values" '{}'
+        $result = & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Select-Object -Last 1
+        $result.ComputeKind | Should -Be 'functionapp'
+        (Get-Content "$azdFixture/calls")[0..1] | Should -Be @('env get-values --output json', 'env set COMPUTE_KIND functionapp')
+    }
+
+    It 'allows nonpersistent offline defaults without azd' {
+        $env:COMPUTE_KIND = $null
+        $result = & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults | Select-Object -Last 1
+        $result.ComputeKind | Should -Be 'functionapp'
+        Test-Path "$azdFixture/calls" | Should -BeFalse
+    }
+
+    It 'stops default persistence at a real nonzero azd exit without changing the process selection' {
+        $global:pub.UseNativeAzd = $true
+        $env:COMPUTE_KIND = $null
+        Set-Content "$azdFixture/failure" 'env set COMPUTE_KIND'
+        { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv | Out-Null } |
+            Should -Throw "*Unable to persist azd environment default 'COMPUTE_KIND'*"
+        $env:COMPUTE_KIND | Should -BeNullOrEmpty
+        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values --output json','env set COMPUTE_KIND functionapp')
+    }
+    It 'stops smoke on a real az native exit during <Command>' -ForEach @(
+        @{ Command = 'account show'; ErrorPattern = '*Enabled*'; Stage = 'account show' }
+        @{ Command = 'resource show'; ErrorPattern = '*exit*'; Stage = 'resource show' }
+    ) {
+        $global:pub.NativeAzFailure = $Stage
+        Set-Content "$azdFixture/failure" $Stage
+        { & "$root/scripts/Test-LiveDeployment.ps1" @target -ResourceGroupName rg -StorageAccountName reportstore -MaxAttempts 1 | Out-Null } |
+            Should -Throw $ErrorPattern
+        $global:pub.BlobReads | Should -Be 0
+        $global:pub.Writes.Count | Should -Be 0
+    }
+    It 'stops the actual smoke configure sequence on a native failure at <Failure>' -ForEach @(
+        @{ Failure = 'auth login'; Existing = $false; Count = 1 }
+        @{ Failure = 'env new'; Existing = $false; Count = 2 }
+        @{ Failure = 'env select'; Existing = $true; Count = 2 }
+        @{ Failure = 'env set AZURE_SUBSCRIPTION_ID'; Existing = $false; Count = 3 }
+        @{ Failure = 'env set AZURE_TENANT_ID'; Existing = $false; Count = 4 }
+        @{ Failure = 'env set AZURE_LOCATION'; Existing = $false; Count = 5 }
+        @{ Failure = 'env set AZURE_RESOURCE_GROUP'; Existing = $false; Count = 6 }
+    ) {
+        Set-Content "$azdFixture/failure" $Failure
+        $workflowRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        New-Item $workflowRoot -ItemType Directory | Out-Null
+        if ($Existing) {
+            New-Item "$workflowRoot/.azure/smoke" -ItemType Directory -Force | Out-Null
+            New-Item "$workflowRoot/.azure/smoke/.env" -ItemType File | Out-Null
+        }
+        Set-Alias azd $nativeAzd
+        Push-Location $workflowRoot
+        try {
+            { & $smokeConfigure } | Should -Throw
+        }
+        finally {
+            Pop-Location
+        }
+        $calls = @(Get-Content "$azdFixture/calls")
+        $calls.Count | Should -Be $Count
+        $calls[-1] | Should -BeLike "$Failure*"
+    }
+    It 'selects an existing smoke environment and writes both selectors on success' {
+        $workflowRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        New-Item "$workflowRoot/.azure/smoke" -ItemType Directory -Force | Out-Null
+        New-Item "$workflowRoot/.azure/smoke/.env" -ItemType File | Out-Null
+        Set-Alias azd $nativeAzd
+        Push-Location $workflowRoot
+        try {
+            & $smokeConfigure
+        }
+        finally {
+            Pop-Location
+        }
+        $calls = @(Get-Content "$azdFixture/calls")
+        $calls.Count | Should -Be 6
+        $calls[1..3] | Should -Be @('env select smoke', 'env set AZURE_SUBSCRIPTION_ID fixture-value', 'env set AZURE_TENANT_ID fixture-value')
+    }
+    It 'keys caches by resource subscription and tenant and revalidates each cache hit' {
+        . "$root/scripts/Common-AzurePublish.ps1"
+        Initialize-PublishTarget @target
+        $uri="https://management.azure.com/subscriptions/$subscription/resourceGroups/rg"
+        Get-AzAccessToken -Url $uri | Out-Null
+        $first=$global:pub.TokenRequests.Count
+        Get-AzAccessToken -Url $uri | Out-Null
+        $global:pub.TokenRequests.Count | Should -Be ($first+1) # fresh guard token only
+        $global:pub.Subscription='44444444-4444-4444-8444-444444444444'
+        $global:pub.ArmSubscription=$global:pub.Subscription
+        Initialize-PublishTarget -SubscriptionId $global:pub.Subscription -TenantId $tenant
+        $before=$global:pub.TokenRequests.Count
+        Get-AzAccessToken -Url "https://management.azure.com/subscriptions/$($global:pub.Subscription)/resourceGroups/rg" | Out-Null
+        $global:pub.TokenRequests.Count | Should -Be ($before+2)
+        $global:pub.State='Disabled'
+        {Get-AzAccessToken -Url "https://management.azure.com/subscriptions/$($global:pub.Subscription)/resourceGroups/rg"} | Should -Throw '*Enabled*'
+    }
+}

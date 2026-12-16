@@ -13,21 +13,32 @@ Describe 'Function App OneDeploy credential handling' {
             . ([scriptblock]::Create($function.Extent.Text))
         }
 
+        # These credential controls use a verified publisher target. The target guard
+        # itself is exercised against inert responses in PublisherTarget.Tests.ps1.
+        function Assert-PublishTarget { $fixture.TargetChecks++ }
+
         function az {
+            $subscriptionIndex = [array]::IndexOf($args, '--subscription')
+            if ($subscriptionIndex -lt 0 -or $args[$subscriptionIndex + 1] -cne $SubscriptionId) {
+                throw 'The publisher did not bind the test command to the verified subscription.'
+            }
+            $commandArguments = [System.Collections.Generic.List[object]]::new()
+            $commandArguments.AddRange($args)
+            $commandArguments.RemoveRange($subscriptionIndex, 2)
             $global:LASTEXITCODE = 0
-            if ($args[0] -eq 'storage' -and $args[1] -eq 'blob') {
-                if ($args[2] -eq 'upload') { return }
-                if ($args[2] -eq 'generate-sas') {
+            if ($commandArguments[0] -eq 'storage' -and $commandArguments[1] -eq 'blob') {
+                if ($commandArguments[2] -eq 'upload') { return }
+                if ($commandArguments[2] -eq 'generate-sas') {
                     $global:LASTEXITCODE = $fixture.SasExitCode
                     return 'sp=r&sig=fixture%2Bprivate%2Fsignature'
                 }
             }
-            if ($args[0] -ne 'deployment' -or $args[1] -ne 'group' -or $args[2] -ne 'create') {
+            if ($commandArguments[0] -ne 'deployment' -or $commandArguments[1] -ne 'group' -or $commandArguments[2] -ne 'create') {
                 throw "Unexpected test command: $args"
             }
 
-            $template = $args[[array]::IndexOf($args, '--template-file') + 1]
-            $parameters = $args[[array]::IndexOf($args, '--parameters') + 1].Substring(1)
+            $template = $commandArguments[$commandArguments.IndexOf('--template-file') + 1]
+            $parameters = $commandArguments[$commandArguments.IndexOf('--parameters') + 1].Substring(1)
             $fixture.Template = Get-Content -LiteralPath $template -Raw
             $fixture.Staging = Split-Path $parameters -Parent
             if (-not $IsWindows) {
@@ -39,12 +50,13 @@ Describe 'Function App OneDeploy credential handling' {
             return @($fixture.ErrorCode, "Fixture diagnostic: $($fixture.DeploymentInput)", 'Decoded signature: fixture+private/signature')
         }
 
+        $SubscriptionId = '10000000-0000-4000-8000-000000000001'
         $releasedPackageFileName = 'released-package.zip'
         $fixtureUri = 'https://example.blob.core.windows.net/packages/released-package.zip?sp=r&sig=fixture%2Bprivate%2Fsignature'
     }
 
     BeforeEach {
-        $fixture = @{ SasExitCode = 0; DeploymentAttempts = 0; Failures = 0; ErrorCode = '' }
+        $fixture = @{ TargetChecks = 0; SasExitCode = 0; DeploymentAttempts = 0; Failures = 0; ErrorCode = '' }
     }
 
     It 'keeps failed token generation output private' {
@@ -54,6 +66,7 @@ Describe 'Function App OneDeploy credential handling' {
             Publish-ReleasedPackageBlob -StorageAccountName example -ContainerName packages -ContainerUri 'https://example.blob.core.windows.net/packages' -PackagePath fake.zip | Out-Null
         }
         catch { $failure = $_.Exception.Message }
+        $fixture.TargetChecks | Should -Be 2
         $failure | Should -Match 'Generating a read-only SAS.*19'
         $failure | Should -Not -Match 'fixture%2Bprivate%2Fsignature'
     }
@@ -81,6 +94,7 @@ Describe 'Function App OneDeploy credential handling' {
         $diagnostics | Should -Match 'Fixture diagnostic:'
         $diagnostics | Should -Not -Match 'fixture%2Bprivate%2Fsignature|fixture\+private/signature'
         $fixture.DeploymentAttempts | Should -Be $Attempts
+        $fixture.TargetChecks | Should -Be $Attempts
         Should -Invoke Start-Sleep -Times ($Attempts - 1) -Exactly
         $fixture.Staging | Should -Not -Exist
     }

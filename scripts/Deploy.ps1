@@ -2,6 +2,8 @@
 
 [CmdletBinding()]
 param(
+    [string]$SubscriptionId,
+    [string]$TenantId,
     [string]$ResourceGroupName = $env:AZURE_RESOURCE_GROUP,
     [switch]$PlanOnly,
     [switch]$SkipProvision,
@@ -16,7 +18,21 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'Common-AzurePublish.ps1')
 
-if (-not (Get-Command -Name 'azd' -ErrorAction SilentlyContinue)) {
+function Get-VerifiedAzdSelection {
+    $selected = Get-AzdEnvironmentValues -RequireSuccessfulRead
+    if ($selected['AZURE_SUBSCRIPTION_ID'] -ine $script:PublishTarget.SubscriptionId -or
+        $selected['AZURE_TENANT_ID'] -ine $script:PublishTarget.TenantId) {
+        throw 'The selected azd environment must match the explicit subscription and tenant.'
+    }
+    return $selected
+}
+
+Initialize-PublishTarget -SubscriptionId $SubscriptionId -TenantId $TenantId
+$SubscriptionId = $script:PublishTarget.SubscriptionId
+$TenantId = $script:PublishTarget.TenantId
+
+
+if ((-not $SkipProvision -or $PlanOnly) -and -not (Get-Command -Name 'azd' -ErrorAction SilentlyContinue)) {
     throw 'Azure Developer CLI (azd) is required.'
 }
 
@@ -24,22 +40,35 @@ if (-not $SkipValidation) {
     & (Join-Path $PSScriptRoot 'Validate-Repository.ps1') -ValidateAllUpstreamContracts
 }
 
-if ($PlanOnly) {
-    & azd provision --preview
-    if ($LASTEXITCODE -ne 0) {
-        throw 'azd provision --preview failed.'
+if (-not $SkipProvision -or $PlanOnly) {
+    $provisionArguments = @('provision')
+    if ($PlanOnly) {
+        $provisionArguments += '--preview'
     }
-    return
+
+    Assert-PublishTarget
+    $selected = Get-VerifiedAzdSelection
+    if (-not [string]::IsNullOrWhiteSpace($ResourceGroupName) -and
+        -not [string]::Equals($selected['AZURE_RESOURCE_GROUP'], $ResourceGroupName, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The selected azd resource group must match the explicit resource group before provisioning.'
+    }
+
+    & azd @provisionArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "azd $($provisionArguments -join ' ') failed."
+    }
+    if ($PlanOnly) {
+        return
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ResourceGroupName) -and (-not $SkipPublish -or $RunSmokeTest)) {
+        # Provisioning can create and record the resource group in the selected environment.
+        $selected = Get-VerifiedAzdSelection
+        $ResourceGroupName = $selected['AZURE_RESOURCE_GROUP']
+    }
 }
 
-if (-not $SkipProvision) {
-    & azd provision
-    if ($LASTEXITCODE -ne 0) {
-        throw 'azd provision failed.'
-    }
-}
-
-$resolvedResourceGroupName = if ([string]::IsNullOrWhiteSpace($ResourceGroupName)) {
+$resolvedResourceGroupName = if ($SkipProvision -and [string]::IsNullOrWhiteSpace($ResourceGroupName)) {
     Get-EnvironmentValue -Name 'AZURE_RESOURCE_GROUP'
 }
 else {
@@ -50,12 +79,12 @@ if (-not $SkipPublish) {
     if ([string]::IsNullOrWhiteSpace($resolvedResourceGroupName)) {
         throw 'ResourceGroupName could not be resolved after provisioning.'
     }
-    & (Join-Path $PSScriptRoot 'Publish-Deployment.ps1') -ResourceGroupName $resolvedResourceGroupName
+    & (Join-Path $PSScriptRoot 'Publish-Deployment.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $resolvedResourceGroupName
 }
 
 if ($RunSmokeTest) {
     if ([string]::IsNullOrWhiteSpace($resolvedResourceGroupName)) {
         throw 'ResourceGroupName is required for live smoke testing.'
     }
-    & (Join-Path $PSScriptRoot 'Test-LiveDeployment.ps1') -ResourceGroupName $resolvedResourceGroupName -AccessToken $AccessToken
+    & (Join-Path $PSScriptRoot 'Test-LiveDeployment.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $resolvedResourceGroupName -AccessToken $AccessToken
 }

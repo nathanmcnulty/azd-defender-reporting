@@ -11,7 +11,7 @@ Describe 'Upstream lock promotion' {
         $fixture = Join-Path $TestDrive ([guid]::NewGuid().ToString())
         $scripts = Join-Path $fixture 'scripts'
         New-Item -ItemType Directory -Path $scripts, (Join-Path $fixture 'contracts'), (Join-Path $fixture 'vendor') | Out-Null
-        foreach ($file in 'Common-AzurePublish.ps1', 'Update-UpstreamLock.ps1') {
+        foreach ($file in 'Common-AzurePublish.ps1', 'Publish-TargetGuard.ps1', 'Update-UpstreamLock.ps1') {
             Copy-Item (Join-Path $repoRoot "scripts/$file") $scripts
         }
         Copy-Item (Join-Path $repoRoot 'contracts/upstream-lock.json') (Join-Path $fixture 'contracts')

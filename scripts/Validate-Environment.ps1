@@ -16,6 +16,11 @@ $repoRoot = Split-Path -Path $scriptRoot -Parent
 
 . (Join-Path $scriptRoot 'Common-AzurePublish.ps1')
 
+# Persistent defaults depend on a fresh, valid snapshot of the selected environment.
+if ($ApplyDefaults -and $PersistAzdEnv) {
+    Get-AzdEnvironmentValues -RequireSuccessfulRead | Out-Null
+}
+
 function Set-ProcessAndAzdDefault {
     [CmdletBinding()]
     param(
@@ -30,23 +35,15 @@ function Set-ProcessAndAzdDefault {
         return
     }
 
-    [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
-
-    if (-not $ApplyDefaults -or -not $PersistAzdEnv) {
-        return
-    }
-
-    $azd = Get-Command -Name 'azd' -ErrorAction SilentlyContinue
-    if ($null -eq $azd) {
-        return
-    }
-
-    try {
+    if ($PersistAzdEnv) {
+        $azd = Get-Command -Name 'azd' -ErrorAction Stop
         & $azd.Source env set $Name $Value | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Unable to persist azd environment default '$Name'."
+        }
     }
-    catch {
-        Write-Verbose "Unable to persist azd env default '$Name'. $_"
-    }
+
+    [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
 }
 
 function Set-DeployerPrincipalDefaults {
@@ -57,43 +54,18 @@ function Set-DeployerPrincipalDefaults {
         return
     }
 
-    $azPath = (Get-Command -Name 'az' -ErrorAction SilentlyContinue)?.Source
-    if (-not $azPath) {
-        return
-    }
-
-    try {
-        $principalType = (& $azPath account show --query user.type --output tsv 2>$null | Out-String).Trim()
-        if ([string]::IsNullOrWhiteSpace($principalType)) {
-            $principalType = 'user'
-        }
-
-        if ($principalType -eq 'user') {
-            $principalId = (& $azPath ad signed-in-user show --query id --output tsv 2>$null | Out-String).Trim()
-            if ([string]::IsNullOrWhiteSpace($principalId)) {
-                return
-            }
-
-            Set-ProcessAndAzdDefault -Name 'DEPLOYER_PRINCIPAL_ID' -Value $principalId
-            Set-ProcessAndAzdDefault -Name 'DEPLOYER_PRINCIPAL_TYPE' -Value 'User'
-            return
-        }
-
-        $servicePrincipalAppId = (& $azPath account show --query user.name --output tsv 2>$null | Out-String).Trim()
-        if ([string]::IsNullOrWhiteSpace($servicePrincipalAppId)) {
-            return
-        }
-
-        $servicePrincipalObjectId = (& $azPath ad sp show --id $servicePrincipalAppId --query id --output tsv 2>$null | Out-String).Trim()
-        if ([string]::IsNullOrWhiteSpace($servicePrincipalObjectId)) {
-            return
-        }
-
-        Set-ProcessAndAzdDefault -Name 'DEPLOYER_PRINCIPAL_ID' -Value $servicePrincipalObjectId
+    Initialize-PublishTarget
+    $account = Get-AzCliJson -Arguments @('account', 'show', '--output', 'json')
+    if ($account.user.type -eq 'user') {
+        $principal = Invoke-AzRestJson -Method GET -Url 'https://graph.microsoft.com/v1.0/me?$select=id'
+        Set-ProcessAndAzdDefault -Name 'DEPLOYER_PRINCIPAL_ID' -Value ([string]$principal.id)
+        Set-ProcessAndAzdDefault -Name 'DEPLOYER_PRINCIPAL_TYPE' -Value 'User'
+    } else {
+        $appId = [guid]::Parse([string]$account.user.name).ToString()
+        $principal = Invoke-AzRestJson -Method GET -Url "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId%20eq%20'$appId'&`$select=id"
+        if (@($principal.value).Count -ne 1) { throw 'The selected deployer service principal is ambiguous.' }
+        Set-ProcessAndAzdDefault -Name 'DEPLOYER_PRINCIPAL_ID' -Value ([string]$principal.value[0].id)
         Set-ProcessAndAzdDefault -Name 'DEPLOYER_PRINCIPAL_TYPE' -Value 'ServicePrincipal'
-    }
-    catch {
-        Write-Verbose "Unable to determine deployer principal defaults. $_"
     }
 }
 
@@ -171,14 +143,6 @@ function Resolve-HostedAuthSecurityGroupSetting {
     return $resolvedValue
 }
 
-Set-ProcessAndAzdDefault -Name 'COMPUTE_KIND' -Value 'functionapp'
-Set-ProcessAndAzdDefault -Name 'WEB_KIND' -Value 'containerapp'
-Set-ProcessAndAzdDefault -Name 'DASHBOARD_PACKAGE_MODE' -Value 'auto'
-Set-ProcessAndAzdDefault -Name 'SKIP_HOSTED_AUTH_SETUP' -Value 'false'
-$compatibilityLock = Get-UpstreamCompatibilityLock
-Set-ProcessAndAzdDefault -Name 'DEFENDER_REPORTING_REPO' -Value ([string]$compatibilityLock.repository)
-Set-ProcessAndAzdDefault -Name 'DEFENDER_REPORTING_REF' -Value ([string]$compatibilityLock.ref)
-
 @(
     'AZURE_RESOURCE_GROUP',
     'COMPUTE_KIND',
@@ -196,7 +160,24 @@ Set-ProcessAndAzdDefault -Name 'DEFENDER_REPORTING_REF' -Value ([string]$compati
     Import-AzdEnvironmentValue -Name $_ | Out-Null
 }
 
-Set-DeployerPrincipalDefaults
+# Resolved deployment outputs outrank raw selectors. Keep defaults out of the
+# raw azd settings when a resolved output already supplies the effective choice.
+if (-not (Get-EnvironmentValue -Name 'computeKindResolved')) {
+    Set-ProcessAndAzdDefault -Name 'COMPUTE_KIND' -Value 'functionapp'
+}
+if (-not (Get-EnvironmentValue -Name 'webKindResolved')) {
+    Set-ProcessAndAzdDefault -Name 'WEB_KIND' -Value 'containerapp'
+}
+if (-not (Get-EnvironmentValue -Name 'dashboardPackageModeResolved')) {
+    Set-ProcessAndAzdDefault -Name 'DASHBOARD_PACKAGE_MODE' -Value 'auto'
+}
+Set-ProcessAndAzdDefault -Name 'SKIP_HOSTED_AUTH_SETUP' -Value 'false'
+$compatibilityLock = Get-UpstreamCompatibilityLock
+Set-ProcessAndAzdDefault -Name 'DEFENDER_REPORTING_REPO' -Value ([string]$compatibilityLock.repository)
+Set-ProcessAndAzdDefault -Name 'DEFENDER_REPORTING_REF' -Value ([string]$compatibilityLock.ref)
+
+# Offline validation and publication do not infer an ambient deployer identity.
+if ($CommandName -eq 'preprovision') { Set-DeployerPrincipalDefaults }
 
 $mode = & (Join-Path $scriptRoot 'Get-DeploymentMode.ps1')
 $resolvedSkipHostedAuthSetup = Resolve-BooleanString -Value (Get-EnvironmentValue -Name 'SKIP_HOSTED_AUTH_SETUP') -Default $false

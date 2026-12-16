@@ -50,10 +50,14 @@ function Get-AzCliJson {
         [string[]]$Arguments
     )
 
+    Assert-PublishTarget
+    if ($Arguments -contains '--subscription' -or $Arguments -contains '--tenant') { throw 'CLI target selectors are owned by the publisher guard.' }
+    $Arguments += @('--subscription', $script:PublishTarget.SubscriptionId)
     $commandOutput = @(az @Arguments 2>&1)
+    $exitCode = $LASTEXITCODE
     $commandText = Get-TextFromProcessOutput -Output $commandOutput
-    if ($LASTEXITCODE -ne 0) {
-        throw $commandText
+    if ($exitCode -ne 0) {
+        throw "Azure CLI exited with code ${exitCode}. $commandText"
     }
 
     if ([string]::IsNullOrWhiteSpace($commandText)) {
@@ -70,10 +74,14 @@ function Get-AzCliText {
         [string[]]$Arguments
     )
 
+    Assert-PublishTarget
+    if ($Arguments -contains '--subscription' -or $Arguments -contains '--tenant') { throw 'CLI target selectors are owned by the publisher guard.' }
+    $Arguments += @('--subscription', $script:PublishTarget.SubscriptionId)
     $commandOutput = @(az @Arguments 2>&1)
+    $exitCode = $LASTEXITCODE
     $commandText = Get-TextFromProcessOutput -Output $commandOutput
-    if ($LASTEXITCODE -ne 0) {
-        throw $commandText
+    if ($exitCode -ne 0) {
+        throw "Azure CLI exited with code ${exitCode}. $commandText"
     }
 
     return $commandText
@@ -90,56 +98,28 @@ function Test-AzRestNotFound {
 
 function Get-AzAccessToken {
     [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Url
-    )
+    param([Parameter(Mandatory)][string]$Url)
 
-    $requestUri = [System.Uri]$Url
-    $hostName = $requestUri.Host.ToLowerInvariant()
-    $tokenCacheName = 'AzAccessTokenCache'
-    $tokenCache = Get-Variable -Name $tokenCacheName -Scope Script -ErrorAction SilentlyContinue
-    if ($null -eq $tokenCache) {
-        $script:AzAccessTokenCache = @{}
+    Assert-PublishTarget
+    $uri = [uri]$Url
+    Assert-PublishRequestUri -Uri $uri
+    $resource = switch ($uri.Host) {
+        'management.azure.com' { 'https://management.azure.com/' }
+        'graph.microsoft.com' { 'https://graph.microsoft.com' }
+        default { 'https://storage.azure.com/' }
     }
-
-    $resourceKey = switch ($hostName) {
-        'management.azure.com' { 'arm'; break }
-        'graph.microsoft.com' { 'ms-graph'; break }
-        default { '{0}://{1}/' -f $requestUri.Scheme, $requestUri.Host; break }
+    $key = "$resource|$($script:PublishTarget.SubscriptionId)|$($script:PublishTarget.TenantId)".ToLowerInvariant()
+    if (-not (Get-Variable AzAccessTokenCache -Scope Script -ErrorAction SilentlyContinue)) { $script:AzAccessTokenCache = @{} }
+    if ($script:AzAccessTokenCache.ContainsKey($key) -and $script:AzAccessTokenCache[$key].ExpiresOn -gt (Get-Date).AddMinutes(5)) {
+        return $script:AzAccessTokenCache[$key].AccessToken
     }
-
-    if ($script:AzAccessTokenCache.ContainsKey($resourceKey)) {
-        $cachedToken = $script:AzAccessTokenCache[$resourceKey]
-        if ($cachedToken.ExpiresOn -gt (Get-Date).AddMinutes(5)) {
-            return $cachedToken.AccessToken
-        }
-    }
-
-    $tokenArguments = @('account', 'get-access-token', '--output', 'json')
-    if ($resourceKey -in @('arm', 'ms-graph')) {
-        $tokenArguments += @('--resource-type', $resourceKey)
-    }
-    else {
-        $tokenArguments += @('--resource', $resourceKey)
-    }
-
-    $tokenResponse = Get-AzCliJson -Arguments $tokenArguments
-    if ($null -eq $tokenResponse -or [string]::IsNullOrWhiteSpace([string]$tokenResponse.accessToken)) {
-        throw "Failed to acquire an Azure access token for '$resourceKey'."
-    }
-
+    $response = Get-PublishTokenResponse -Resource $resource -Graph:($uri.Host -eq 'graph.microsoft.com')
     $expiresOn = Get-Date
-    if ($tokenResponse.PSObject.Properties.Match('expiresOn').Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$tokenResponse.expiresOn)) {
-        $expiresOn = [datetimeoffset]::Parse([string]$tokenResponse.expiresOn).UtcDateTime
+    if ($response.PSObject.Properties['expiresOn']) {
+        try { $expiresOn = [datetimeoffset]::Parse([string]$response.expiresOn).UtcDateTime } catch { throw 'Invalid token expiry metadata.' }
     }
-
-    $script:AzAccessTokenCache[$resourceKey] = [PSCustomObject]@{
-        AccessToken = [string]$tokenResponse.accessToken
-        ExpiresOn = $expiresOn
-    }
-
-    return [string]$tokenResponse.accessToken
+    $script:AzAccessTokenCache[$key] = [pscustomobject]@{ AccessToken = $response.accessToken; ExpiresOn = $expiresOn }
+    return $response.accessToken
 }
 
 function Invoke-AzRestJson {
@@ -166,6 +146,8 @@ function Invoke-AzRestJson {
         Headers = $headers
         UseBasicParsing = $true
         SkipHttpErrorCheck = $true
+        MaximumRedirection = 0
+        TimeoutSec = 120
     }
 
     if ($PSBoundParameters.ContainsKey('Body') -and $Method -notin @('GET', 'DELETE')) {
@@ -173,6 +155,7 @@ function Invoke-AzRestJson {
         $requestArguments.ContentType = 'application/json'
     }
 
+    Assert-PublishTarget
     $response = Invoke-WebRequest @requestArguments
     $statusCode = [int]$response.StatusCode
     $responseText = [string]$response.Content
@@ -313,42 +296,86 @@ function Get-HostedAssetsContract {
 
 function Get-AzdEnvironmentValues {
     [CmdletBinding()]
-    param()
+    param([switch]$Refresh, [switch]$RequireSuccessfulRead)
 
     $cachedValues = Get-Variable -Name AzdEnvironmentValues -Scope Script -ErrorAction SilentlyContinue
-    if ($null -ne $cachedValues) {
+    if (-not ($Refresh -or $RequireSuccessfulRead) -and $null -ne $cachedValues) {
         return $script:AzdEnvironmentValues
     }
 
     $script:AzdEnvironmentValues = @{}
     $azdCommand = Get-Command -Name 'azd' -ErrorAction SilentlyContinue
     if ($null -eq $azdCommand) {
+        if ($RequireSuccessfulRead) { throw 'Azure Developer CLI (azd) is required to read the selected environment before persisting defaults.' }
         return $script:AzdEnvironmentValues
     }
 
-    $commandOutput = @(& $azdCommand.Source env get-values 2>&1)
+    if ($RequireSuccessfulRead) {
+        $commandOutput = @(& $azdCommand.Source env get-values --output json 2>$null)
+    }
+    else {
+        $commandOutput = @(& $azdCommand.Source env get-values 2>&1)
+    }
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        if ($RequireSuccessfulRead) { throw "azd env get-values failed with exit code $exitCode." }
+        return $script:AzdEnvironmentValues
+    }
+
     $commandText = Get-TextFromProcessOutput -Output $commandOutput
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commandText)) {
+    if ([string]::IsNullOrWhiteSpace($commandText)) {
+        if ($RequireSuccessfulRead) { throw 'azd env get-values returned empty stdout.' }
         return $script:AzdEnvironmentValues
     }
 
-    foreach ($line in ($commandText -split "`r?`n")) {
-        if ($line -notmatch '^(?:export\s+)?([A-Za-z0-9_]+)=(.*)$') {
-            continue
+    $values = @{}
+    if ($RequireSuccessfulRead -and $commandText.StartsWith('{')) {
+        try {
+            $json = [System.Text.Json.JsonDocument]::Parse($commandText)
         }
-
-        $name = $Matches[1]
-        $rawValue = $Matches[2].Trim()
-        if ($rawValue.Length -ge 2) {
-            $quote = $rawValue[0]
-            if (($quote -eq '"' -or $quote -eq "'") -and $rawValue[-1] -eq $quote) {
-                $rawValue = $rawValue.Substring(1, $rawValue.Length - 2)
+        catch {
+            throw 'azd env get-values returned malformed JSON.'
+        }
+        try {
+            # Inspect every property before inserting it into the environment map.
+            foreach ($entry in $json.RootElement.EnumerateObject()) {
+                if ($entry.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::String -or
+                    $values.ContainsKey($entry.Name)) {
+                    throw 'azd env get-values returned invalid environment entries.'
+                }
+                $values[$entry.Name] = $entry.Value.GetString()
             }
         }
+        finally {
+            $json.Dispose()
+        }
+    }
+    else {
+        foreach ($line in ($commandText -split "`r?`n")) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -notmatch '^(?:export\s+)?([A-Za-z0-9_]+)=(.*)$') {
+                if ($RequireSuccessfulRead) { throw 'azd env get-values returned malformed key=value output.' }
+                continue
+            }
 
-        $script:AzdEnvironmentValues[$name] = $rawValue
+            $name = $Matches[1]
+            $rawValue = $Matches[2].Trim()
+            if ($rawValue.Length -gt 0 -and $rawValue[0] -in @('"', "'")) {
+                if ($rawValue.Length -ge 2 -and $rawValue[-1] -eq $rawValue[0]) {
+                    $rawValue = $rawValue.Substring(1, $rawValue.Length - 2)
+                }
+                elseif ($RequireSuccessfulRead) {
+                    throw 'azd env get-values returned an unterminated quoted value.'
+                }
+            }
+            if ($RequireSuccessfulRead -and $values.ContainsKey($name)) {
+                throw 'azd env get-values returned duplicate environment entries.'
+            }
+            $values[$name] = $rawValue
+        }
     }
 
+    $script:AzdEnvironmentValues = $values
     return $script:AzdEnvironmentValues
 }
 
@@ -454,3 +481,5 @@ function Resolve-StorageAccountName {
         -ResourceType 'Microsoft.Storage/storageAccounts' `
         -FriendlyName 'storage account'
 }
+
+. (Join-Path $PSScriptRoot 'Publish-TargetGuard.ps1')

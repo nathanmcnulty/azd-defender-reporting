@@ -80,6 +80,8 @@ After provisioning and publication, run:
 .\scripts\Test-LiveDeployment.ps1 -ResourceGroupName <rg> -AccessToken <token>
 ```
 
+`-AccessToken` is an explicit caller trust boundary. The caller must supply a bearer intended for the target application's tenant and audience. The wrapper verifies the selected subscription, resource group, Container App resource ID, and ARM-reported public Azure ingress before sending the bearer. It sends the bearer only to that HTTPS endpoint, disables redirects, and does not validate token claims.
+
 The smoke test verifies a nonempty dashboard blob, every required hosted asset, Container App reachability, and expected unauthenticated challenge behavior. With a bearer token it additionally requires HTTP 200 and rejects the placeholder page.
 
 `.github\workflows\live-smoke.yml` provides scheduled and manual OIDC-backed coverage. It is opt-in: set repository variable `AZURE_SMOKE_ENABLED=true`, configure `AZURE_LOCATION` and `AZURE_SMOKE_RESOURCE_GROUP`, and provide federated-identity secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID`. Use a dedicated disposable environment and least-privilege identity.
@@ -96,3 +98,50 @@ Local validation proves:
 Optional live publish validation can now exercise the full Flex Consumption publish path, the Automation publish path, and the hosted Container App surface once a real Azure environment exists and the signed-in operator has blob data access to the wrapper storage account.
 
 Live validation is intentionally separate because it mutates Azure resources and requires credentials; ordinary pull-request validation remains deterministic and Azure-free.
+
+## Explicit operator publication target (issue #23)
+
+All maintained publication entrypoints accept `-SubscriptionId` and `-TenantId`.
+When omitted, they resolve `AZURE_SUBSCRIPTION_ID` and `AZURE_TENANT_ID` from the
+process or selected azd environment. CLI defaults never establish approval and
+are never changed. `Deploy.ps1` additionally requires the selected azd environment
+to match both selectors before provisioning. When a resource group is supplied,
+the selected azd environment must also name that group before provisioning or
+preview. Publication-only execution can use `-SkipProvision`. The read-only
+smoke entrypoint receives the same selectors.
+
+The local operator guard adapts the subscription/tenant/Enabled checks reviewed
+in azd-reference commit `59522c4` (PR #131). A scoped CLI account check and a newly
+acquired, metadata-verified ARM token precede a fresh subscription GET. Only an
+exact subscription ID, tenant ID and `Enabled` state pass. Every mutation gets
+another fresh check, including cache hits, template files and OneDeploy retries.
+Discovered compute/storage IDs must match the requested subscription, resource
+group, type and name. Public-cloud storage endpoints must match the bound account.
+Graph tokens are selected by tenant (CLI disallows combining tenant and subscription
+selectors); ARM/storage tokens are selected by subscription and verify both fields.
+Caches include resource, subscription and tenant. This operator-only adaptation does
+not import the unrelated hosted runtime or require a network fetch from Reference.
+
+The frozen upstream template publisher uses ambient authentication. The maintained
+wrapper therefore reuses its offline template-state/manifest helpers but owns the
+bound HTTP uploads. The upstream archive, release package, compatibility hashes and
+manifest shape are unchanged; no upstream publishing/authentication helper is called.
+Metadata is written only after all uploads succeed. Publication errors fail closed
+without fallback login or automatic replay of template uploads.
+
+`-BuildOnly` remains authentication-free. Fully specified non-hosted
+`Publish-Deployment.ps1 -PlanOnly` is offline; plans requiring discovery or hosted
+auth inspection require target validation. Hosted planning never uploads templates.
+`Validate-Repository.ps1 -ValidateAllUpstreamContracts` remains offline (Bicep and
+local Az.Accounts build input are required). Automatic deployer identity discovery
+is confined to preprovision and uses the verified target; ordinary validation does
+not consult ambient identities.
+
+`tests/PublisherTarget.Tests.ps1` invokes actual maintained entrypoints using strict
+native/HTTP tripwires. It covers malformed/missing selectors, cached Enabled versus
+fresh Disabled, wrong/malformed/failed ARM reads, wrong token metadata, exact resource
+bindings, state changes after the first write, cross-target cache isolation,
+non-default valid targets, Function/Automation orchestration, hosted auth and offline
+paths. Tests do not authenticate or perform live writes. Passing source tests or CI
+is not publisher/Azure qualification; issue #20 and REPORT-002 retain the approved
+native deployment, workload, delivery and cleanup gates.

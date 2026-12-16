@@ -19,6 +19,7 @@ jobs:
       AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
       AZURE_RESOURCE_GROUP: ${{ vars.AZURE_SMOKE_RESOURCE_GROUP }}
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-powershell
@@ -33,9 +34,22 @@ jobs:
         shell: pwsh
         run: |
           azd auth login --client-id '${{ secrets.AZURE_CLIENT_ID }}' --tenant-id '${{ secrets.AZURE_TENANT_ID }}' --federated-credential-provider github
-          azd env new smoke --no-prompt 2>$null
+          if ($LASTEXITCODE -ne 0) { throw 'azd authentication failed.' }
+          if (Test-Path -LiteralPath '.azure/smoke/.env' -PathType Leaf) {
+            azd env select smoke
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to select the existing smoke environment.' }
+          } else {
+            azd env new smoke --no-prompt
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to create the smoke environment.' }
+          }
+          azd env set AZURE_SUBSCRIPTION_ID $env:AZURE_SUBSCRIPTION_ID
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to set the smoke subscription.' }
+          azd env set AZURE_TENANT_ID $env:AZURE_TENANT_ID
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to set the smoke tenant.' }
           azd env set AZURE_LOCATION $env:AZURE_LOCATION
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to set the smoke location.' }
           azd env set AZURE_RESOURCE_GROUP $env:AZURE_RESOURCE_GROUP
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to set the smoke resource group.' }
       - name: Deploy and smoke test
         shell: pwsh
-        run: .\scripts\Deploy.ps1 -ResourceGroupName $env:AZURE_RESOURCE_GROUP -RunSmokeTest
+        run: .\scripts\Deploy.ps1 -SubscriptionId $env:AZURE_SUBSCRIPTION_ID -TenantId $env:AZURE_TENANT_ID -ResourceGroupName $env:AZURE_RESOURCE_GROUP -RunSmokeTest
