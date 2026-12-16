@@ -113,9 +113,9 @@ The maintained publisher still builds, verifies and publishes the locked
 runbook, its runtime, templates and variables. It creates no schedule, schedule
 association or job, and does not disable or delete existing scheduling. Before
 publication, it requires complete, empty inventories of schedules, job-schedule
-links and [webhooks](https://learn.microsoft.com/en-us/rest/api/automation/webhook/list-by-automation-account?view=rest-automation-2023-11-01).
+links and [webhooks](https://learn.microsoft.com/en-us/rest/api/automation/webhook/list-by-automation-account?view=rest-automation-2024-10-23).
 It checks again immediately before publishing the runbook. Existing triggers,
-malformed inventories and failed or partial reads stop the publication. Use a new
+duplicate properties, and failed, malformed or partial inventories stop publication. Use a new
 dedicated account and coordinate exclusive access during the operation. A
 concurrent change can still be detected after templates or the draft were staged.
 
@@ -232,8 +232,10 @@ All maintained publication entrypoints accept `-SubscriptionId` and `-TenantId`.
 When omitted, they resolve `AZURE_SUBSCRIPTION_ID` and `AZURE_TENANT_ID` from the
 process or selected azd environment. CLI defaults never establish approval and
 are never changed. `Deploy.ps1` additionally requires the selected azd environment
-to match both selectors before provisioning; publication-only execution can use
-`-SkipProvision`. The read-only smoke entrypoint receives the same selectors.
+to match both selectors before provisioning. When a resource group is supplied,
+the selected azd environment must also name that group before provisioning or
+preview. Publication-only execution can use `-SkipProvision`. The read-only
+smoke entrypoint receives the same selectors.
 
 The local operator guard adapts the subscription/tenant/Enabled checks reviewed
 in azd-reference commit `59522c4` (PR #131). A scoped CLI account check and a newly

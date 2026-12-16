@@ -67,7 +67,7 @@ function Assert-AutomationRuntimeReadback {
         $runtimeData.properties.runtime.version -isnot [string] -or $runtimeData.properties.runtime.version -cne $spec.version -or
         $runtimeData.properties.defaultPackages -isnot [Collections.IDictionary] -or $runtimeData.properties.defaultPackages.Count -ne 0){throw 'Runtime metadata does not match the locked environment.'}
     if($packageData -isnot [Collections.IDictionary] -or $packageData.value -isnot [array] -or $packageData.value.Count -ne 1 -or
-        ($packageData.Contains('nextLink') -and $null -ne $packageData.nextLink -and ($packageData.nextLink -isnot [string] -or $packageData.nextLink -cne ''))){throw 'Runtime package inventory is incomplete or unexpected.'}
+        ($packageData.Contains('nextLink') -and $null -ne $packageData.nextLink -and ($packageData.nextLink -isnot [string] -or $packageData.nextLink.Length -ne 0))){throw 'Runtime package inventory is incomplete or unexpected.'}
     $package=$packageData.value[0]
     if($package -isnot [Collections.IDictionary] -or $package.id -isnot [string] -or $package.id -ine "$RuntimeId/packages/$($spec.package.name)" -or
         $package.name -isnot [string] -or $package.name -cne $spec.package.name -or $package.properties -isnot [Collections.IDictionary] -or

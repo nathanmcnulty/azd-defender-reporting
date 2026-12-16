@@ -331,16 +331,23 @@ function Get-AzdEnvironmentValues {
     $values = @{}
     if ($RequireSuccessfulRead -and $commandText.StartsWith('{')) {
         try {
-            $json = ConvertFrom-Json -InputObject $commandText -AsHashtable -ErrorAction Stop
+            $json = [System.Text.Json.JsonDocument]::Parse($commandText)
         }
         catch {
             throw 'azd env get-values returned malformed JSON.'
         }
-        foreach ($entry in $json.GetEnumerator()) {
-            if ($entry.Value -isnot [string] -or $values.ContainsKey($entry.Key)) {
-                throw 'azd env get-values returned invalid environment entries.'
+        try {
+            # Inspect every property before inserting it into the environment map.
+            foreach ($entry in $json.RootElement.EnumerateObject()) {
+                if ($entry.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::String -or
+                    $values.ContainsKey($entry.Name)) {
+                    throw 'azd env get-values returned invalid environment entries.'
+                }
+                $values[$entry.Name] = $entry.Value.GetString()
             }
-            $values[$entry.Key] = $entry.Value
+        }
+        finally {
+            $json.Dispose()
         }
     }
     else {
@@ -482,7 +489,8 @@ function Assert-AutomationTriggersAbsent {
         -ResourceType 'Microsoft.Automation/automationAccounts' -Name $AutomationAccountName
 
     foreach ($collection in @('schedules', 'jobSchedules', 'webhooks')) {
-        $url = "https://management.azure.com$($account.id)/${collection}?api-version=2023-11-01"
+        $apiVersion = if ($collection -eq 'webhooks') { '2024-10-23' } else { '2023-11-01' }
+        $url = "https://management.azure.com$($account.id)/${collection}?api-version=$apiVersion"
         $headers = @{
             Authorization = 'Bearer {0}' -f (Get-AzAccessToken -Url $url)
             Accept = 'application/json'
@@ -493,24 +501,36 @@ function Assert-AutomationTriggersAbsent {
         if ([int]$httpResponse.StatusCode -ne 200) {
             throw "-ManualOnly could not read the complete '$collection' inventory (HTTP $($httpResponse.StatusCode))."
         }
-        # Preserve and validate the root shape here, before PowerShell can
-        # enumerate a singleton array through a helper's return pipeline.
         try {
-            $response = ConvertFrom-Json -InputObject ([string]$httpResponse.Content) -NoEnumerate -ErrorAction Stop
+            $inventory = [System.Text.Json.JsonDocument]::Parse([string]$httpResponse.Content)
         }
         catch {
             throw "-ManualOnly could not parse the '$collection' inventory as JSON."
         }
-        # A partial, missing or malformed listing cannot establish an isolated,
-        # trigger-free account. Do not disable or delete another operator's work.
-        if ($response -isnot [pscustomobject] -or -not $response.PSObject.Properties['value'] -or
-            $response.value -isnot [array] -or $response.value.Count -ne 0) {
-            throw "-ManualOnly requires an Automation account with no schedules, job-schedule links or webhooks; '$collection' was not confirmed empty."
+        try {
+            $properties = @{}
+            if ($inventory.RootElement.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                foreach ($property in $inventory.RootElement.EnumerateObject()) {
+                    if ($properties.ContainsKey($property.Name)) {
+                        throw "-ManualOnly found duplicate properties in the '$collection' inventory."
+                    }
+                    $properties[$property.Name] = $property.Value
+                }
+            }
+
+            # Incomplete or ambiguous responses cannot establish a trigger-free account.
+            $items = $properties['value']
+            if ($null -eq $items -or $items.ValueKind -ne [System.Text.Json.JsonValueKind]::Array -or $items.GetArrayLength() -ne 0) {
+                throw "-ManualOnly requires an Automation account with no schedules, job-schedule links or webhooks; '$collection' was not confirmed empty."
+            }
+            $nextLink = $properties['nextLink']
+            if ($null -ne $nextLink -and $nextLink.ValueKind -ne [System.Text.Json.JsonValueKind]::Null -and
+                ($nextLink.ValueKind -ne [System.Text.Json.JsonValueKind]::String -or $nextLink.GetString().Length -ne 0)) {
+                throw "-ManualOnly requires a complete '$collection' inventory with no continuation link."
+            }
         }
-        $nextLink = $response.PSObject.Properties['nextLink']
-        if ($nextLink -and $null -ne $nextLink.Value -and
-            ($nextLink.Value -isnot [string] -or $nextLink.Value -ne '')) {
-            throw "-ManualOnly requires a complete '$collection' inventory with no continuation link."
+        finally {
+            $inventory.Dispose()
         }
     }
 }
