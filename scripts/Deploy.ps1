@@ -38,7 +38,7 @@ if (-not $SkipProvision -or $PlanOnly) {
     }
 
     Assert-PublishTarget
-    $selected = Get-AzdEnvironmentValues -Refresh
+    $selected = Get-AzdEnvironmentValues -RequireSuccessfulRead
     if ($selected['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
         $selected['AZURE_TENANT_ID'] -ine $TenantId) {
         throw 'The selected azd environment must match the explicit subscription and tenant before provisioning.'

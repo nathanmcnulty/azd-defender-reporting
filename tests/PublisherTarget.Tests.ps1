@@ -280,11 +280,29 @@ Set-Content "$env:ASTRA_AZD_FIXTURE/values" 'AZURE_SUBSCRIPTION_ID=99999999-9999
         try {
             { & "$root/scripts/Deploy.ps1" -PlanOnly:$Preview -SkipPublish | Out-Null } |
                 Should -Throw '*selected azd environment must match*'
-            (Get-Content "$azdFixture/calls") | Should -Be @('env get-values', 'env get-values')
+            (Get-Content "$azdFixture/calls") | Should -Be @('env get-values', 'env get-values --output json')
         }
         finally {
             Copy-Item "$root/scripts/Validate-Repository.maintained.ps1" $validation -Force
         }
+    }
+    It 'stops before provisioning on <Kind>' -ForEach @(
+        @{ Kind = 'duplicate selected environment settings'; Expected = '*duplicate environment entries*' }
+        @{ Kind = 'selected environment data present only on stderr'; Expected = '*empty stdout*' }
+    ) {
+        $global:pub.UseNativeAzd = $true
+        $settings = @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
+        if ($Kind -eq 'duplicate selected environment settings') {
+            Set-Content "$azdFixture/values" -Value ($settings + "AZURE_TENANT_ID=$tenant")
+        }
+        else {
+            Set-Content "$azdFixture/values" -Value ''
+            Set-Content "$azdFixture/stderr" -Value $settings
+        }
+        Set-Alias azd $nativeAzd
+        { & "$root/scripts/Deploy.ps1" @target -SkipValidation -SkipPublish | Out-Null } |
+            Should -Throw $Expected
+        @(Get-Content "$azdFixture/calls") | Should -HaveCount 1
     }
     It 'allows the freshly matched <Operation> old control' -ForEach @(
         @{ Operation = 'preview'; Preview = $true; Call = 'provision --preview' }
@@ -294,7 +312,7 @@ Set-Content "$env:ASTRA_AZD_FIXTURE/values" 'AZURE_SUBSCRIPTION_ID=99999999-9999
         Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant")
         Set-Alias azd $nativeAzd
         & "$root/scripts/Deploy.ps1" -PlanOnly:$Preview -SkipValidation -SkipPublish | Out-Null
-        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values', 'env get-values', $Call)
+        (Get-Content "$azdFixture/calls") | Should -Be @('env get-values', 'env get-values --output json', $Call)
     }
     It 'rejects <Fault> with <Selection> smoke resources before any smoke dispatch' -ForEach @(
         foreach ($selection in @('explicit', 'discovered')) {
