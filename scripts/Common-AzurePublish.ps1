@@ -524,7 +524,7 @@ function Assert-AutomationTriggersAbsent {
             }
             $nextLink = $properties['nextLink']
             if ($null -ne $nextLink -and $nextLink.ValueKind -ne [System.Text.Json.JsonValueKind]::Null -and
-                ($nextLink.ValueKind -ne [System.Text.Json.JsonValueKind]::String -or $nextLink.GetString() -cne '')) {
+                ($nextLink.ValueKind -ne [System.Text.Json.JsonValueKind]::String -or $nextLink.GetString().Length -ne 0)) {
                 throw "-ManualOnly requires a complete '$collection' inventory with no continuation link."
             }
         }

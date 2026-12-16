@@ -157,6 +157,8 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
                 'ArrayRoot' {'[{"value":[]}]'}
                 'NullRoot' {'null'}
                 'InvalidJson' {'not-json'}
+                'NulNextLink' {'{"value":[],"nextLink":"\u0000"}'}
+                'SoftHyphenNextLink' {'{"value":[],"nextLink":"\u00ad"}'}
                 'DuplicateValue' {'{"value":[{"name":"existing"}],"value":[]}'}
                 'EscapedDuplicateValue' {'{"valu\u0065":[{"name":"existing"}],"value":[]}'}
                 'DuplicateNextLink' {'{"value":[],"nextLink":"https://management.azure.com/more","nextLink":null}'}
@@ -368,7 +370,7 @@ AfterAll {
     It 'rejects unsafe manual-only scheduling state before any write through <Entry> (<State>)' -ForEach @(
         foreach($entry in @('Publish-AutomationRunbook','Publish-Deployment')){
             foreach($state in @('ExistingSchedule','ExistingLink','ExistingWebhook','Malformed','NullValue','ScalarValue','Paged','FailedRead',
-                'PartialResponse','ArrayRoot','ArrayNextLink','NumericNextLink','WhitespaceNextLink','NullRoot','InvalidJson','HttpFailure')){
+                'PartialResponse','ArrayRoot','ArrayNextLink','NumericNextLink','WhitespaceNextLink','NullRoot','InvalidJson','HttpFailure','NulNextLink','SoftHyphenNextLink')){
                 @{Entry=$entry;State=$state}
             }
         }
