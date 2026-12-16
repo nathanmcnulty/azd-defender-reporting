@@ -11,8 +11,10 @@ Use a private JSON context with exactly these fields:
 - TenantId, SubscriptionId and a client-selected JobId (nonempty GUID strings).
 - ResourceGroupName, AutomationAccountName, RunbookName and StorageAccountName.
 - AutomationPrincipalId and ExpectedUserName, from the approved identity readback.
-- RunbookSha256, the exact published UTF-8 runbook bytes expected from the reviewed
-  maintained build/publication path; no approximate source-to-deployment inference.
+- RunbookSha256, the exact UTF-8 bytes returned by the published runbook content
+  endpoint. Independently compare that readback with the reviewed build before
+  recording its digest. Azure returned the same text without the leading UTF-8
+  BOM during native validation. Keep the generated artifact's digest separately.
 - FixtureSha256, the reviewed whole-fixture identity from Test-SyntheticExportFixture.
 - RuntimeContractSha256, the byte digest returned by Get-AutomationRuntimeContract
   for the reviewed contracts/automation-runtime.json in this checkout.
