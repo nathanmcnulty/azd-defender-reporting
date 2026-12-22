@@ -52,4 +52,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Unable to set the smoke resource group.' }
       - name: Deploy and smoke test
         shell: pwsh
-        run: .\scripts\Deploy.ps1 -SubscriptionId $env:AZURE_SUBSCRIPTION_ID -TenantId $env:AZURE_TENANT_ID -ResourceGroupName $env:AZURE_RESOURCE_GROUP -RunSmokeTest
+        run: .\scripts\Deploy.ps1 -SubscriptionId $env:AZURE_SUBSCRIPTION_ID -TenantId $env:AZURE_TENANT_ID -ResourceGroupName $env:AZURE_RESOURCE_GROUP -RunSmokeTest -RequireManagedHostedAuth

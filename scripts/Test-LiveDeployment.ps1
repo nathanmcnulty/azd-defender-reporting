@@ -10,6 +10,7 @@ param(
     [string]$ContainerAppName,
     [string]$AccessToken,
     [switch]$RequireAnonymousDenial,
+    [switch]$AllowManagedLoginRedirect,
     [int]$MaxAttempts = 12,
     [int]$DelaySeconds = 15
 )
@@ -25,10 +26,21 @@ if ($RequireAnonymousDenial -and -not [string]::IsNullOrWhiteSpace($AccessToken)
 
 Initialize-PublishTarget -SubscriptionId $SubscriptionId -TenantId $TenantId
 
-function Test-SmokeAnonymousResponse {
-    param([int]$StatusCode, [switch]$RequireDenial)
+function Test-SmokeManagedLoginRedirect {
+    param([int]$StatusCode, [uri]$Endpoint, [uri]$Location)
 
-    if ($RequireDenial -and $StatusCode -notin @(401, 403)) {
+    if ($StatusCode -notin @(301, 302, 303, 307, 308) -or $null -eq $Location) { return $false }
+    $target = [uri]::new($Endpoint, $Location)
+    return ($target.Scheme -ceq 'https' -and
+        [string]::Equals($target.IdnHost, $Endpoint.IdnHost, [StringComparison]::OrdinalIgnoreCase) -and
+        $target.Port -eq $Endpoint.Port -and -not $target.UserInfo -and -not $target.Fragment -and
+        [string]::Equals($target.AbsolutePath, '/.auth/login/aad', [StringComparison]::Ordinal))
+}
+
+function Test-SmokeAnonymousResponse {
+    param([int]$StatusCode, [switch]$RequireDenial, [bool]$ManagedLoginRedirect)
+
+    if ($RequireDenial -and $StatusCode -notin @(401, 403) -and -not $ManagedLoginRedirect) {
         throw "Hosted surface did not explicitly deny anonymous access (HTTP $StatusCode)."
     }
     if ($StatusCode -notin @(200, 301, 302, 303, 307, 308, 401, 403)) {
@@ -175,6 +187,7 @@ if ($mode.RequiresHostedSurface) {
         } else { [System.Net.Http.HttpCompletionOption]::ResponseContentRead }
         $response = $client.Send($request, $completion)
         $statusCode = [int]$response.StatusCode
+        $location = $response.Headers.Location
         $responseContent = if ($statusCode -eq 200 -and -not [string]::IsNullOrWhiteSpace($AccessToken) -and $null -ne $response.Content) {
             $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         } else { '' }
@@ -189,8 +202,12 @@ if ($mode.RequiresHostedSurface) {
         $handler.Dispose()
     }
     $anonymousAccessDenied = $false
+    $anonymousLoginRedirect = $false
     if ([string]::IsNullOrWhiteSpace($AccessToken)) {
-        $anonymousAccessDenied = Test-SmokeAnonymousResponse $statusCode -RequireDenial:$RequireAnonymousDenial
+        if ($AllowManagedLoginRedirect) {
+            $anonymousLoginRedirect = Test-SmokeManagedLoginRedirect $statusCode $uri $location
+        }
+        $anonymousAccessDenied = Test-SmokeAnonymousResponse $statusCode -RequireDenial:$RequireAnonymousDenial -ManagedLoginRedirect:$anonymousLoginRedirect
     }
     else {
         if ($statusCode -ne 200) {
@@ -202,6 +219,7 @@ if ($mode.RequiresHostedSurface) {
     }
     $result.ContainerAppResourceId = $app.ResourceId
     $result.AnonymousAccessDenied = $anonymousAccessDenied
+    $result.AnonymousLoginRedirect = $anonymousLoginRedirect
     $result.ContainerAppName = $resolvedContainerAppName
     $result.ContainerAppUrl = $uri
     $result.HttpStatusCode = $statusCode

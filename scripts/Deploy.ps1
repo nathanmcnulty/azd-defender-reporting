@@ -11,6 +11,7 @@ param(
     [switch]$SkipValidation,
     [switch]$ManualOnly,
     [switch]$RunSmokeTest,
+    [switch]$RequireManagedHostedAuth,
     [string]$AccessToken
 )
 
@@ -95,5 +96,15 @@ if ($RunSmokeTest) {
     if ([string]::IsNullOrWhiteSpace($resolvedResourceGroupName)) {
         throw 'ResourceGroupName is required for live smoke testing.'
     }
-    & (Join-Path $PSScriptRoot 'Test-LiveDeployment.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $resolvedResourceGroupName -AccessToken $AccessToken
+    $requireDenial = $false
+    if ($RequireManagedHostedAuth) {
+        $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
+        if ($mode.RequiresHostedSurface) {
+            $skipAuthSetup = Resolve-BooleanString -Value (Get-EnvironmentValue -Name 'SKIP_HOSTED_AUTH_SETUP') -Default $false
+            $requireDenial = -not $skipAuthSetup
+        }
+    }
+    & (Join-Path $PSScriptRoot 'Test-LiveDeployment.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId `
+        -ResourceGroupName $resolvedResourceGroupName -AccessToken $AccessToken `
+        -RequireAnonymousDenial:$requireDenial -AllowManagedLoginRedirect:$requireDenial
 }
