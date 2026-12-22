@@ -42,6 +42,10 @@ BeforeAll {
             $sim.Reads++
             if($sim.ContainsKey('ExtraReadSeconds')){$sim.Time += $sim.ExtraReadSeconds}
             if($sim.Reads -le $sim.ReadFailures){return @{StatusCode=503;Body=$null}}
+            if($sim.ContainsKey('ReadFailureAfter') -and $sim.Reads -gt $sim.ReadFailureAfter) {
+                if ($sim.ContainsKey('ReadTransportFailure')) { throw 'Synthetic transport failure' }
+                return @{StatusCode=404;Body=$null}
+            }
             if($sim.MissingAfterSubmit){return @{StatusCode=404;Body=$null}}
             $status=if($sim.Stopping){if($sim.StopNeverTerminal){'Stopping'}else{'Stopped'}}else{$sim.Status}
             $id=($uri -split '\?')[0] -replace '^https://management.azure.com',''
@@ -49,7 +53,8 @@ BeforeAll {
             $runbook=if($sim.WrongRunbook){'foreign-runbook'}else{'Invoke-DashboardPipeline'}
             $parameters=@{}+$sim.Payload.properties.parameters
             if($sim.UnsafeParameters){$parameters.UseExistingExportsOnly='false'}
-            return @{StatusCode=200;Body=@{id=$id;name='11111111-2222-4333-8444-555555555555';properties=@{status=$status;runbook=@{name=$runbook};parameters=$parameters}}}
+            $providerJobId=if ($sim.ContainsKey('ProviderJobId')) { $sim.ProviderJobId } else { '77777777-2222-4333-8444-555555555555' }
+            return @{StatusCode=200;Body=@{id=$id;name='11111111-2222-4333-8444-555555555555';properties=@{jobId=$providerJobId;status=$status;runbook=@{name=$runbook};parameters=$parameters}}}
         }.GetNewClosure()
         return $arguments
     }
@@ -114,10 +119,45 @@ Describe 'Exact-job single-submit lifecycle' {
         $script:sim.SubmitThrows=$true; $script:sim.MissingAfterSubmit=$true
         $result=Invoke-ValidationJobLifecycle @script:arguments
         $result.requiresReconciliation | Should -BeTrue
-        $result.stopAttempted | Should -BeTrue
+        $result.stopAttempted | Should -BeFalse
         $result.cleanupAllowed | Should -BeFalse
         @($script:sim.Calls | Where-Object method -eq 'PUT').Count | Should -Be 1
-        @($script:sim.Calls | Where-Object method -eq 'POST').Count | Should -Be 1
+        @($script:sim.Calls | Where-Object method -eq 'POST').Count | Should -Be 0
+    }
+    It 'rejects a missing, malformed, or empty provider job ID before recording success or stopping' -ForEach @(
+        @{ ProviderId=$null }, @{ ProviderId='not-a-guid' }, @{ ProviderId='00000000-0000-0000-0000-000000000000' }
+    ) {
+        $script:sim.ProviderJobId=$ProviderId
+        $result=Invoke-ValidationJobLifecycle @script:arguments
+        $result.outcome | Should -BeExactly 'binding-violation'
+        $result.quiescenceConfirmed | Should -BeFalse
+        $result.stopAttempted | Should -BeFalse
+    }
+    It 'never stops a previously bound job after a fresh failed read on <Route>' -ForEach @(
+        @{ Route='timeout'; Transport=$false }, @{ Route='timeout'; Transport=$true },
+        @{ Route='reconcile'; Transport=$false }, @{ Route='reconcile'; Transport=$true }
+    ) {
+        $first = $null
+        if ($Route -eq 'reconcile') { $first = Invoke-ValidationJobLifecycle @script:arguments }
+        $script:sim.Status='Running'
+        $script:sim.ReadFailureAfter=1
+        if ($Transport) { $script:sim.ReadTransportFailure=$true }
+        $result=Invoke-ValidationJobLifecycle @script:arguments -ReconcileOnly:($null -ne $first)
+        $result.providerJobId | Should -BeExactly '77777777-2222-4333-8444-555555555555'
+        $result.stopAttempted | Should -BeFalse
+        $result.quiescenceConfirmed | Should -BeFalse
+        @($script:sim.Calls | Where-Object method -eq 'POST').Count | Should -Be 0
+    }
+    It 'preserves the distinct provider job ID and refuses changed identity on reconciliation' {
+        $first=Invoke-ValidationJobLifecycle @script:arguments
+        $first.providerJobId | Should -BeExactly '77777777-2222-4333-8444-555555555555'
+        (Get-Content $script:receipt -Raw | ConvertFrom-Json).providerJobId | Should -BeExactly $first.providerJobId
+        $script:sim.ProviderJobId='88888888-2222-4333-8444-555555555555'
+        $script:sim.Calls.Clear()
+        $second=Invoke-ValidationJobLifecycle @script:arguments -ReconcileOnly
+        $second.quiescenceConfirmed | Should -BeFalse
+        $second.providerJobId | Should -BeExactly $first.providerJobId
+        @($script:sim.Calls | Where-Object method -ne 'GET').Count | Should -Be 0
     }
     It 'stops at an absolute deadline despite continuous Running responses and confirms terminal state' {
         $script:sim.Status='Running'
@@ -233,12 +273,12 @@ Describe 'Exact-job single-submit lifecycle' {
         $result.submissionAttempted | Should -BeFalse
         @($script:sim.Calls | Where-Object method -eq 'PUT').Count | Should -Be 0
     }
-    It 'still stops and confirms the job if receipt updates fail after submission' {
+    It 'does not stop when it cannot persist the provider identity after submission' {
         $script:sim.BlockReceiptOnSubmit=$true; $script:sim.Status='Running'
         $result=Invoke-ValidationJobLifecycle @script:arguments
         $result.evidenceWriteFailed | Should -BeTrue
-        $result.stopAttempted | Should -BeTrue
-        $result.quiescenceConfirmed | Should -BeTrue
+        $result.stopAttempted | Should -BeFalse
+        $result.quiescenceConfirmed | Should -BeFalse
         $result.cleanupAllowed | Should -BeFalse
     }
     It 'never overwrites an existing job or treats a failed absence check as 404' -ForEach @(200,403,500) {
@@ -272,12 +312,24 @@ Describe 'Exact-job single-submit lifecycle' {
         $result.requiresReconciliation | Should -BeTrue
         @($script:sim.Calls | Where-Object method -eq 'POST').Count | Should -Be 0
     }
-    It 'uses a bounded read-error budget, then stops and confirms the same job' {
-        $script:sim.ReadFailures=2
+    It 'exhausts a bounded read-error budget without stopping an unverified provider job' {
+        $script:sim.ReadFailures=[int]::MaxValue
         $result=Invoke-ValidationJobLifecycle @script:arguments
         $result.outcome | Should -Be 'read-budget-exhausted'
-        $result.quiescenceConfirmed | Should -BeTrue
+        $result.quiescenceConfirmed | Should -BeFalse
+        $result.requiresReconciliation | Should -BeTrue
+        @($script:sim.Calls | Where-Object method -eq 'POST').Count | Should -Be 0
         @($script:sim.Calls | Where-Object method -eq 'PUT').Count | Should -Be 1
+    }
+    It 'records a newly observed provider GUID before stopping after an execution read budget expires' {
+        $script:sim.ReadFailures=2
+        $script:sim.Status='Running'
+        $result=Invoke-ValidationJobLifecycle @script:arguments
+        $result.stopAttempted | Should -BeTrue
+        $result.quiescenceConfirmed | Should -BeTrue
+        $receipt=Get-Content $script:receipt -Raw | ConvertFrom-Json
+        $receipt.providerJobId | Should -BeExactly '77777777-2222-4333-8444-555555555555'
+        [array]::IndexOf($receipt.events.code, 'stop-provider-identity-bound') | Should -BeLessThan ([array]::IndexOf($receipt.events.code, 'stop-possible'))
     }
     It 'reconciles the same persisted operation without another PUT and rechecks terminal state' {
         $first=Invoke-ValidationJobLifecycle @script:arguments

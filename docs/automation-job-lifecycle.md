@@ -16,7 +16,11 @@ The protocol uses the Automation 2024-10-23 Jobs API:
 and [stop](https://learn.microsoft.com/en-us/rest/api/automation/job/stop?view=rest-automation-2024-10-23).
 One client-selected GUID identifies the resource; a new receipt permits at most
 one PUT. Lost responses and absent reads never cause another PUT. A 201 is not
-execution success: reads must match the job ID/name, runbook and six safe parameters.
+execution success: reads must match the ARM job resource ID and name, runbook and six safe parameters.
+The first bound read also records the service's distinct `properties.jobId`
+GUID; subsequent reads and reconciliation must match it. Every stop requires a fresh read of both identities in a recognized nonterminal
+state. A newly observed provider GUID must be durably recorded before stop.
+A cached identity or repeated absence cannot authorize a stop.
 
 ## Callback contract and remaining integration
 

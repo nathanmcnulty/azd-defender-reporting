@@ -702,10 +702,26 @@ Set-Content "$env:ASTRA_AZD_FIXTURE/values" 'AZURE_SUBSCRIPTION_ID=99999999-9999
         $global:pub.BlobReads | Should -Be 0
         $global:pub.Writes.Count | Should -Be 0
     }
+    It 'does not qualify a public page or redirect as explicit anonymous denial' {
+        $path=Join-Path $root 'scripts/Test-LiveDeployment.ps1'
+        $ast=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$null,[ref]$null)
+        $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Test-SmokeAnonymousResponse'}, $false)
+        . ([scriptblock]::Create($definition.Extent.Text))
+        foreach ($status in 200,302) {
+            (Test-SmokeAnonymousResponse $status) | Should -BeFalse
+            { Test-SmokeAnonymousResponse $status -RequireDenial } | Should -Throw '*did not explicitly deny*'
+        }
+        foreach ($status in 401,403) {
+            (Test-SmokeAnonymousResponse $status -RequireDenial) | Should -BeTrue
+        }
+    }
     It 'keeps the verified self-contained smoke route working in inert stubs' {
         $global:pub.AllowBlobRead = $true
         $result = & "$root/scripts/Test-LiveDeployment.ps1" @target -ResourceGroupName rg -MaxAttempts 1
         $result.StorageAccountName | Should -Be 'reportstore'
+        $result.TenantId | Should -BeExactly $tenant
+        $result.SubscriptionId | Should -BeExactly $subscription
+        $result.StorageAccountResourceId | Should -BeExactly "/subscriptions/$subscription/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/reportstore"
         $global:pub.BlobReads | Should -Be 1
         $global:pub.Writes.Count | Should -Be 0
     }

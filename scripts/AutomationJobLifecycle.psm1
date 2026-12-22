@@ -100,6 +100,12 @@ function Invoke-ValidationJobLifecycle {
                 $intentStream.Write($bytes, 0, $bytes.Length); $intentStream.Flush($true)
             } finally { $intentStream.Dispose() }
         }
+        if (-not $receipt.Contains('providerJobId')) { $receipt['providerJobId'] = $null }
+        $savedProviderJobId = [guid]::Empty
+        if ($null -ne $receipt['providerJobId'] -and ($receipt['providerJobId'] -isnot [string] -or $receipt['providerJobId'].Length -ne 36 -or
+            -not [guid]::TryParseExact($receipt['providerJobId'], 'D', [ref]$savedProviderJobId) -or $savedProviderJobId -eq [guid]::Empty)) {
+            throw 'Invalid provider job ID in existing receipt.'
+        }
         $receipt.quiescenceConfirmed = $false
         $receipt.terminalStatus = $null
         $receipt.outcome = 'intent-recorded'
@@ -121,7 +127,7 @@ function Invoke-ValidationJobLifecycle {
                 [IO.File]::Move($stage, $receiptFullPath, $true)
             } catch {
                 $receipt.evidenceWriteFailed = $true
-                if ($Required) { throw 'Required receipt update failed; no submission permitted.' }
+                if ($Required) { throw 'Required receipt update failed; mutation is not permitted.' }
             }
         }
         function Confirm-Check([scriptblock]$Check, [double]$Deadline, [int]$Limit = $requestLimit) {
@@ -135,8 +141,8 @@ function Invoke-ValidationJobLifecycle {
             if ($response.StatusCode -ne 200) { throw 'Job read did not return 200.' }
             try {
             $body = $response.Body
-            if ($body -isnot [Collections.IDictionary] -or $body.id -isnot [string] -or $body.id -ine $resourceId -or
-                $body.name -isnot [string] -or $body.name -ine $JobId.ToString() -or
+            if ($body -isnot [Collections.IDictionary] -or $body.id -isnot [string] -or -not [string]::Equals($body.id, $resourceId, [StringComparison]::OrdinalIgnoreCase) -or
+                $body.name -isnot [string] -or -not [string]::Equals($body.name, $JobId.ToString(), [StringComparison]::OrdinalIgnoreCase) -or
                 $body.properties.runbook.name -isnot [string] -or $body.properties.runbook.name -cne $RunbookName) {
                 throw [IO.InvalidDataException]::new('Job identity mismatch.')
             }
@@ -145,6 +151,14 @@ function Invoke-ValidationJobLifecycle {
                 if ($readParameters[$key] -isnot [string] -or $readParameters[$key] -cne $parameters[$key]) { throw [IO.InvalidDataException]::new('Job parameters mismatch.') }
             }
             if (@($readParameters.Keys).Count -ne $parameters.Count -or $body.properties.status -isnot [string]) { throw [IO.InvalidDataException]::new('Job parameter shape or status mismatch.') }
+            $observedProviderJobId = [guid]::Empty
+            if ($body.properties['jobId'] -isnot [string] -or $body.properties['jobId'].Length -ne 36 -or
+                -not [guid]::TryParseExact($body.properties['jobId'], 'D', [ref]$observedProviderJobId) -or
+                $observedProviderJobId -eq [guid]::Empty -or
+                ($null -ne $receipt.providerJobId -and [guid]$receipt.providerJobId -ne $observedProviderJobId)) {
+                throw [IO.InvalidDataException]::new('Provider job identity mismatch.')
+            }
+            $receipt.providerJobId = $observedProviderJobId.ToString('D')
             if ($body.properties.status -cnotin @('New','Activating','Queued','Starting','Running','Completed','Failed','Stopped','Blocked','Suspended','Disconnected','Suspending','Stopping','Resuming','Removing')) { return 'Unknown' }
             return $body.properties.status
             } catch { throw [IO.InvalidDataException]::new('Job binding response is invalid.') }
@@ -217,19 +231,23 @@ function Invoke-ValidationJobLifecycle {
             $stopDeadline = (Get-Time) + $StopTimeoutSeconds
             try {
                 Confirm-Check $Guard $stopDeadline
-                if ($ReconcileOnly) {
-                    # An expired original execution window must not prevent a
-                    # fresh terminal check before attempting another stop.
-                    try {
-                        $status = Read-Job $stopDeadline
-                        if ($status -in @('Completed','Failed','Stopped')) {
-                            $receipt.terminalStatus=$status; $receipt.quiescenceConfirmed=$true
-                        }
-                    } catch [IO.InvalidDataException] { $bindingViolation=$true; Save-Event 'reconciliation-binding-violation' }
-                    catch { Save-Event 'reconciliation-read-error' }
+                # A cached GUID does not prove the job at the ARM name is
+                # still the same job. Rebind on every stop path.
+                $hadProviderIdentity = $null -ne $receipt.providerJobId -and -not $receipt.evidenceWriteFailed
+                $status = $null
+                try {
+                    $status = Read-Job $stopDeadline
+                } catch [IO.InvalidDataException] {
+                    Save-Event 'stop-preflight-binding-violation'
+                } catch {
+                    Save-Event 'stop-preflight-read-error'
                 }
-                if (-not $receipt.quiescenceConfirmed -and -not $bindingViolation) {
-                if ($ReconcileOnly) { Confirm-Check $Guard $stopDeadline }
+                if ($status -in @('Completed','Failed','Stopped')) {
+                    $receipt.terminalStatus=$status; $receipt.quiescenceConfirmed=$true
+                }
+                if ($status -in @('New','Activating','Queued','Starting','Running','Blocked','Suspended','Disconnected','Suspending','Stopping','Resuming','Removing')) {
+                if (-not $hadProviderIdentity) { Save-Event 'stop-provider-identity-bound' -Required }
+                Confirm-Check $Guard $stopDeadline
                 $receipt.stopAttempted = $true
                 Save-Event 'stop-possible'
                 try {
@@ -254,7 +272,7 @@ function Invoke-ValidationJobLifecycle {
         }
         Save-Event 'observation-finished'
         [pscustomobject]@{
-            outcome=$receipt.outcome;jobResourceId=$resourceId;receiptPath=$receiptFullPath
+            outcome=$receipt.outcome;jobResourceId=$resourceId;providerJobId=$receipt.providerJobId;receiptPath=$receiptFullPath
             submissionAttempted=$receipt.submissionAttempted;stopAttempted=$receipt.stopAttempted
             terminalStatus=$receipt.terminalStatus;quiescenceConfirmed=$receipt.quiescenceConfirmed
             cleanupAllowed=$false;requiresReconciliation=($receipt.submissionPossible -and -not $receipt.quiescenceConfirmed)
