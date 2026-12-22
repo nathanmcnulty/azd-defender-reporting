@@ -9,6 +9,8 @@ param(
     [string]$StorageAccountName,
     [string]$ContainerAppName,
     [string]$AccessToken,
+    [switch]$RequireAnonymousDenial,
+    [switch]$AllowManagedLoginRedirect,
     [int]$MaxAttempts = 12,
     [int]$DelaySeconds = 15
 )
@@ -16,11 +18,38 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if ($RequireAnonymousDenial -and -not [string]::IsNullOrWhiteSpace($AccessToken)) {
+    throw 'Anonymous denial cannot be tested with a bearer.'
+}
+
 . (Join-Path $PSScriptRoot 'Common-AzurePublish.ps1')
 
 Initialize-PublishTarget -SubscriptionId $SubscriptionId -TenantId $TenantId
 
-function Get-VerifiedSmokeContainerAppUri {
+function Test-SmokeManagedLoginRedirect {
+    param([int]$StatusCode, [uri]$Endpoint, [uri]$Location)
+
+    if ($StatusCode -notin @(301, 302, 303, 307, 308) -or $null -eq $Location) { return $false }
+    $target = [uri]::new($Endpoint, $Location)
+    return ($target.Scheme -ceq 'https' -and
+        [string]::Equals($target.IdnHost, $Endpoint.IdnHost, [StringComparison]::OrdinalIgnoreCase) -and
+        $target.Port -eq $Endpoint.Port -and -not $target.UserInfo -and -not $target.Fragment -and
+        [string]::Equals($target.AbsolutePath, '/.auth/login/aad', [StringComparison]::Ordinal))
+}
+
+function Test-SmokeAnonymousResponse {
+    param([int]$StatusCode, [switch]$RequireDenial, [bool]$ManagedLoginRedirect)
+
+    if ($RequireDenial -and $StatusCode -notin @(401, 403) -and -not $ManagedLoginRedirect) {
+        throw "Hosted surface did not explicitly deny anonymous access (HTTP $StatusCode)."
+    }
+    if ($StatusCode -notin @(200, 301, 302, 303, 307, 308, 401, 403)) {
+        throw "Hosted surface returned unexpected HTTP status $StatusCode."
+    }
+    return $StatusCode -in @(401, 403)
+}
+
+function Get-VerifiedSmokeContainerApp {
     param([string]$Name)
 
     $containerApp = Get-AzCliJson -Arguments @(
@@ -37,7 +66,7 @@ function Get-VerifiedSmokeContainerAppUri {
     if ($fqdn -isnot [string] -or $fqdn -notmatch $expectedHost -or $fqdn.Length -gt 253) {
         throw 'Container App ingress does not match the approved public-cloud endpoint.'
     }
-    return "https://$fqdn"
+    return [pscustomobject]@{ ResourceId = $containerApp.id; Uri = "https://$fqdn" }
 }
 
 function Test-DashboardBlob {
@@ -92,6 +121,9 @@ if (-not (Get-Command -Name 'az' -ErrorAction SilentlyContinue)) {
 }
 
 $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
+if ($RequireAnonymousDenial -and -not $mode.RequiresHostedSurface) {
+    throw 'Anonymous denial requires a hosted surface.'
+}
 $assetContract = Get-HostedAssetsContract
 $resolvedStorageAccountName = Resolve-StorageAccountName -ResourceGroupName $ResourceGroupName -RequestedStorageAccountName $StorageAccountName
 Assert-PublishStorage -StorageAccountName $resolvedStorageAccountName -ResourceGroupName $ResourceGroupName
@@ -102,7 +134,7 @@ if ($mode.RequiresHostedSurface) {
     else {
         $ContainerAppName
     }
-    Get-VerifiedSmokeContainerAppUri -Name $resolvedContainerAppName | Out-Null
+    Get-VerifiedSmokeContainerApp -Name $resolvedContainerAppName | Out-Null
 }
 $dashboardBlobName = if ($mode.EffectivePackageMode -in @('hosted', 'dual')) {
     [string]$assetContract.dashboardBlobNames.hosted
@@ -123,7 +155,10 @@ if ($mode.EffectivePackageMode -in @('hosted', 'dual')) {
 }
 
 $result = [ordered]@{
+    TenantId = $script:PublishTarget.TenantId
+    SubscriptionId = $script:PublishTarget.SubscriptionId
     ResourceGroupName = $ResourceGroupName
+    StorageAccountResourceId = "/subscriptions/$($script:PublishTarget.SubscriptionId)/resourceGroups/$ResourceGroupName/providers/Microsoft.Storage/storageAccounts/$resolvedStorageAccountName"
     StorageAccountName = $resolvedStorageAccountName
     DashboardBlobName = $dashboardBlobName
     RequiredAssetCount = @($assetContract.assets | Where-Object { [bool]$_.required }).Count
@@ -131,7 +166,8 @@ $result = [ordered]@{
 
 if ($mode.RequiresHostedSurface) {
     # Re-read the bound app and endpoint immediately before sending a caller bearer.
-    $uri = Get-VerifiedSmokeContainerAppUri -Name $resolvedContainerAppName
+    $app = Get-VerifiedSmokeContainerApp -Name $resolvedContainerAppName
+    $uri = $app.Uri
     $headers = @{}
     if (-not [string]::IsNullOrWhiteSpace($AccessToken)) {
         $headers.Authorization = "Bearer $AccessToken"
@@ -146,9 +182,15 @@ if ($mode.RequiresHostedSurface) {
             $request.Headers.TryAddWithoutValidation([string]$header.Key, [string]$header.Value) | Out-Null
         }
 
-        $response = $client.Send($request)
+        $completion = if ([string]::IsNullOrWhiteSpace($AccessToken)) {
+            [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead
+        } else { [System.Net.Http.HttpCompletionOption]::ResponseContentRead }
+        $response = $client.Send($request, $completion)
         $statusCode = [int]$response.StatusCode
-        $responseContent = if ($null -eq $response.Content) { '' } else { $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+        $location = $response.Headers.Location
+        $responseContent = if ($statusCode -eq 200 -and -not [string]::IsNullOrWhiteSpace($AccessToken) -and $null -ne $response.Content) {
+            $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        } else { '' }
     }
     finally {
         if ($null -ne $response) {
@@ -159,10 +201,13 @@ if ($mode.RequiresHostedSurface) {
         $client.Dispose()
         $handler.Dispose()
     }
+    $anonymousAccessDenied = $false
+    $anonymousLoginRedirect = $false
     if ([string]::IsNullOrWhiteSpace($AccessToken)) {
-        if ($statusCode -notin @(200, 301, 302, 303, 307, 308, 401, 403)) {
-            throw "Hosted surface returned unexpected HTTP status $statusCode."
+        if ($AllowManagedLoginRedirect) {
+            $anonymousLoginRedirect = Test-SmokeManagedLoginRedirect $statusCode $uri $location
         }
+        $anonymousAccessDenied = Test-SmokeAnonymousResponse $statusCode -RequireDenial:$RequireAnonymousDenial -ManagedLoginRedirect:$anonymousLoginRedirect
     }
     else {
         if ($statusCode -ne 200) {
@@ -172,6 +217,9 @@ if ($mode.RequiresHostedSurface) {
             throw 'Authenticated hosted surface is still serving the placeholder dashboard.'
         }
     }
+    $result.ContainerAppResourceId = $app.ResourceId
+    $result.AnonymousAccessDenied = $anonymousAccessDenied
+    $result.AnonymousLoginRedirect = $anonymousLoginRedirect
     $result.ContainerAppName = $resolvedContainerAppName
     $result.ContainerAppUrl = $uri
     $result.HttpStatusCode = $statusCode

@@ -272,3 +272,16 @@ non-default valid targets, Function/Automation orchestration, hosted auth and of
 paths. Tests do not authenticate or perform live writes. Passing source tests or CI
 is not publisher/Azure qualification; issue #20 and REPORT-002 retain the approved
 native deployment, workload, delivery and cleanup gates.
+
+For the hosted Easy Auth cells, use `Test-LiveDeployment.ps1 -RequireAnonymousDenial`
+with the exact target selectors and no bearer. This requires HTTP 401 or 403,
+records the exact Container App and storage resource IDs, and reads no response
+body for this anonymous check. A redirect is an observation, not explicit denial. The OIDC workflow opts into
+managed hosted authentication enforcement through `Deploy.ps1 -RequireManagedHostedAuth`.
+For a hosted deployment with wrapper-managed auth, the anonymous request must
+return 401 or 403, or redirect to the exact same-origin Entra login path
+(`/.auth/login/aad`). The smoke check never follows the redirect. It records a
+verified login redirect separately from HTTP denial. Non-hosted deployments,
+skipped auth management, and generic callers retain their existing smoke checks.
+The allowed viewer, denied signed-in viewer, exact workload output, rerun and
+cleanup still need their own evidence.

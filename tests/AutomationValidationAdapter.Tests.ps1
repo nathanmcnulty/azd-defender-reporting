@@ -307,7 +307,7 @@ if($message.method -eq 'PUT'){
     $response=@{StatusCode=404;Body=$null}
 }elseif($message.method -eq 'GET'){
     $submitted=Get-Content -LiteralPath $message.state -Raw | ConvertFrom-Json -AsHashtable
-    $response=@{StatusCode=200;Body=@{id=($message.uri -split '\?')[0].Replace('https://management.azure.com','');name=$message.job;properties=@{status='Completed';runbook=$submitted.properties.runbook;parameters=$submitted.properties.parameters}}}
+    $response=@{StatusCode=200;Body=@{id=($message.uri -split '\?')[0].Replace('https://management.azure.com','');name=$message.job;properties=@{jobId='77777777-2222-4333-8444-555555555555';status='Completed';runbook=$submitted.properties.runbook;parameters=$submitted.properties.parameters}}}
 }else{throw 'Unexpected request'}
 [Console]::Out.Write((@{ok=$true;result=$response} | ConvertTo-Json -Depth 20 -Compress))
 '@

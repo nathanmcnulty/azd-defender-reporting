@@ -56,6 +56,9 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
     if (-not $configureMatch.Success) { throw 'Could not locate the scheduled smoke configure step.' }
     $configureBody = $configureMatch.Groups['body'].Value.Replace('${{ secrets.AZURE_CLIENT_ID }}', 'fixture-client').Replace('${{ secrets.AZURE_TENANT_ID }}', 'fixture-tenant')
     $script:smokeConfigure = [scriptblock]::Create(($configureBody -replace '\$env:AZURE_[A-Z_]+', "'fixture-value'"))
+    $deployMatch = [regex]::Match($workflow, '(?m)^      - name: Deploy and smoke test\r?\n        shell: pwsh\r?\n        run: (?<command>[^\r\n]+)')
+    if (-not $deployMatch.Success) { throw 'Could not locate the live smoke deployment step.' }
+    $script:smokeDeployCommand = $deployMatch.Groups['command'].Value
     function global:az {
         $a = @($args); $global:LASTEXITCODE = 0
         if ($global:pub.NativeAzFailure -and ($a -join ' ').StartsWith($global:pub.NativeAzFailure)) {
@@ -702,10 +705,74 @@ Set-Content "$env:ASTRA_AZD_FIXTURE/values" 'AZURE_SUBSCRIPTION_ID=99999999-9999
         $global:pub.BlobReads | Should -Be 0
         $global:pub.Writes.Count | Should -Be 0
     }
+    It 'does not qualify a public page or redirect as explicit anonymous denial' {
+        $path=Join-Path $root 'scripts/Test-LiveDeployment.ps1'
+        $ast=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$null,[ref]$null)
+        $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Test-SmokeAnonymousResponse'}, $false)
+        . ([scriptblock]::Create($definition.Extent.Text))
+        foreach ($status in 200,302) {
+            (Test-SmokeAnonymousResponse $status) | Should -BeFalse
+            { Test-SmokeAnonymousResponse $status -RequireDenial } | Should -Throw '*did not explicitly deny*'
+        }
+        foreach ($status in 401,403) {
+            (Test-SmokeAnonymousResponse $status -RequireDenial) | Should -BeTrue
+        }
+    }
+    It 'enforces the live smoke boundary for <Case> with the workflow and Deploy entrypoint' -ForEach @(
+        @{ Case='managed hosted anonymous 200'; Web='containerapp'; Skip='false'; Status=200; Location=$null; Throws=$true; Strict=$true }
+        @{ Case='managed hosted anonymous challenge'; Web='containerapp'; Skip='false'; Status=401; Location=$null; Throws=$false; Strict=$true }
+        @{ Case='managed hosted exact login redirect'; Web='containerapp'; Skip='false'; Status=302; Location='/.auth/login/aad?post_login_redirect_uri=%2F'; Throws=$false; Strict=$true }
+        @{ Case='managed hosted cross-origin redirect'; Web='containerapp'; Skip='false'; Status=302; Location='https://other.example.test/.auth/login/aad'; Throws=$true; Strict=$true }
+        @{ Case='managed hosted unrelated same-origin redirect'; Web='containerapp'; Skip='false'; Status=302; Location='/elsewhere'; Throws=$true; Strict=$true }
+        @{ Case='managed hosted lookalike login path'; Web='containerapp'; Skip='false'; Status=302; Location='/.auth/login/aad-extra'; Throws=$true; Strict=$true }
+        @{ Case='externally managed hosted reachability'; Web='containerapp'; Skip='true'; Status=200; Location=$null; Throws=$false; Strict=$false }
+        @{ Case='non-hosted smoke'; Web='none'; Skip='false'; Status=200; Location=$null; Throws=$false; Strict=$false }
+    ) {
+        $env:WEB_KIND=$Web
+        $env:SKIP_HOSTED_AUTH_SETUP=$Skip
+        $global:pub.SmokeStatus=$Status
+        $global:pub.SmokeLocation=$Location
+        $smokePath=Join-Path $root 'scripts/Test-LiveDeployment.ps1'
+        $original=Get-Content -LiteralPath $smokePath -Raw
+        $ast=[Management.Automation.Language.Parser]::ParseInput($original,[ref]$null,[ref]$null)
+        $functions=$ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in @('Test-SmokeAnonymousResponse','Test-SmokeManagedLoginRedirect')}, $false)
+        $fake=@'
+param($SubscriptionId,$TenantId,$ResourceGroupName,$AccessToken,[switch]$RequireAnonymousDenial,[switch]$AllowManagedLoginRedirect)
+$global:pub.StrictSmoke = [bool]$RequireAnonymousDenial
+$global:pub.RedirectSmoke = [bool]$AllowManagedLoginRedirect
+'@
+        $probe=@'
+$matched = $AllowManagedLoginRedirect -and (Test-SmokeManagedLoginRedirect -StatusCode $global:pub.SmokeStatus -Endpoint 'https://ca.fixture.westus.azurecontainerapps.io/' -Location $global:pub.SmokeLocation)
+Test-SmokeAnonymousResponse -StatusCode $global:pub.SmokeStatus -RequireDenial:$RequireAnonymousDenial -ManagedLoginRedirect:$matched
+'@
+        $command=$smokeDeployCommand.Replace('.\scripts\Deploy.ps1', ('& "' + (Join-Path $root 'scripts/Deploy.ps1') + '"')).
+            Replace('$env:AZURE_SUBSCRIPTION_ID', "'$subscription'").Replace('$env:AZURE_TENANT_ID', "'$tenant'").
+            Replace('$env:AZURE_RESOURCE_GROUP', "'rg'")
+        Set-Content -LiteralPath $smokePath -Value (($fake, ($functions.Extent.Text -join "`n"), $probe) -join "`n")
+        try {
+            $invoke=[scriptblock]::Create("$command -SkipProvision -SkipPublish -SkipValidation")
+            if ($Throws) { { & $invoke } | Should -Throw '*did not explicitly deny*' }
+            else { & $invoke | Out-Null }
+            $global:pub.StrictSmoke | Should -Be $Strict
+            $global:pub.RedirectSmoke | Should -Be $Strict
+            $global:pub.Writes | Should -BeNullOrEmpty
+
+            if ($Web -eq 'containerapp' -and $Status -eq 200) {
+                & "$root/scripts/Deploy.ps1" @target -ResourceGroupName rg -RunSmokeTest -SkipProvision -SkipPublish -SkipValidation | Out-Null
+                $global:pub.StrictSmoke | Should -BeFalse
+            }
+        } finally {
+            Set-Content -LiteralPath $smokePath -Value $original -NoNewline
+        }
+    }
     It 'keeps the verified self-contained smoke route working in inert stubs' {
         $global:pub.AllowBlobRead = $true
         $result = & "$root/scripts/Test-LiveDeployment.ps1" @target -ResourceGroupName rg -MaxAttempts 1
         $result.StorageAccountName | Should -Be 'reportstore'
+        $result.TenantId | Should -BeExactly $tenant
+        $result.SubscriptionId | Should -BeExactly $subscription
+        $result.StorageAccountResourceId | Should -BeExactly "/subscriptions/$subscription/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/reportstore"
         $global:pub.BlobReads | Should -Be 1
         $global:pub.Writes.Count | Should -Be 0
     }
