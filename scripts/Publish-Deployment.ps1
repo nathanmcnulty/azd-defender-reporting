@@ -14,6 +14,7 @@ param(
     [string]$RepositoryPath = $env:DEFENDER_REPORTING_PATH,
     [string]$RepositoryUrl = $env:DEFENDER_REPORTING_REPO,
     [string]$Ref = $env:DEFENDER_REPORTING_REF,
+    [object]$ExpectedDeploymentPolicy,
     [switch]$PlanOnly,
     [switch]$ManualOnly,
     [switch]$SkipAuthSetup
@@ -120,6 +121,14 @@ else {
     Resolve-BooleanString -Value (Get-EnvironmentValue -Name 'SKIP_HOSTED_AUTH_SETUP') -Default $false
 }
 
+if ($null -ne $ExpectedDeploymentPolicy) {
+    $actualMode = "$($mode.ComputeKind)/$($mode.WebKind)/$($mode.EffectivePackageMode)"
+    $managed = $mode.RequiresHostedSurface -and -not $resolvedSkipAuthSetup
+    if ($ExpectedDeploymentPolicy.Mode -cne $actualMode -or $ExpectedDeploymentPolicy.Managed -ne $managed) {
+        throw 'Deployment mode or auth choice changed before publication.'
+    }
+}
+
 # A fully specified plan is offline; discovery requires a verified explicit target.
 if (-not $PlanOnly -or -not $ResourceGroupName -or -not $StorageAccountName -or
     ($mode.RequiresFunctionAppPublish -and -not $FunctionAppName) -or
@@ -213,6 +222,18 @@ if ($ManualOnly) {
     Assert-AutomationTriggersAbsent -ResourceGroupName $resolvedResourceGroupName -AutomationAccountName ([string]$resolvedNames.AutomationAccountName)
 }
 
+$hostedArguments = @{}
+if ($mode.RequiresHostedSurface -and -not $resolvedSkipAuthSetup) {
+    $hostedArguments.ExpectedAuthPlan = & (Join-Path $PSScriptRoot 'Set-HostedSurfaceAuth.ps1') `
+        -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $resolvedResourceGroupName `
+        -ContainerAppName $resolvedNames.ContainerAppName -SecurityGroup $SecurityGroup `
+        -AppRegistrationDisplayName $AppRegistrationDisplayName -SkipAuthSetup:$false -PlanOnly
+    if ($null -ne $ExpectedDeploymentPolicy -and
+        -not [string]::Equals($hostedArguments.ExpectedAuthPlan.SecurityGroup, $ExpectedDeploymentPolicy.Audience, [StringComparison]::Ordinal)) {
+        throw 'Managed viewer selection changed before publication.'
+    }
+}
+
 $templatePublishResult = if ($requiresTemplatePublish) {
     @(& (Join-Path $PSScriptRoot 'Publish-TemplateAssets.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId `
         -StorageAccountName $resolvedStorageAccountName `
@@ -260,7 +281,7 @@ if ($mode.RequiresAutomationPublish) {
 }
 
 if ($mode.RequiresHostedSurface) {
-    $hostedPublishResult = & (Join-Path $PSScriptRoot 'Publish-HostedSurface.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId `
+    $hostedPublishResult = & (Join-Path $PSScriptRoot 'Publish-HostedSurface.ps1') @hostedArguments -SubscriptionId $SubscriptionId -TenantId $TenantId `
         -ResourceGroupName $resolvedResourceGroupName `
         -ContainerAppName ([string]$resolvedNames.ContainerAppName) `
         -StorageAccountName $resolvedStorageAccountName `
