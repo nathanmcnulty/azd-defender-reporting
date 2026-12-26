@@ -14,7 +14,8 @@ param(
     [int]$MaxAttempts = 12,
     [int]$DelaySeconds = 15,
     [ValidateSet('AllowedViewer','DeniedViewer','WrongAudience', IgnoreCase = $false)][string]$ViewerScenario,
-    [string]$ExpectedHostedReportSha256
+    [string]$ExpectedHostedReportSha256,
+    [string]$ExpectedSmokeMode
 )
 
 Set-StrictMode -Version Latest
@@ -123,6 +124,9 @@ if (-not (Get-Command -Name 'az' -ErrorAction SilentlyContinue)) {
 }
 
 $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
+if ($ExpectedSmokeMode -and $ExpectedSmokeMode -cne "$($mode.ComputeKind)/$($mode.WebKind)/$($mode.EffectivePackageMode)") {
+    throw 'Deployment smoke policy changed before the smoke check.'
+}
 if ($RequireAnonymousDenial -and -not $mode.RequiresHostedSurface) {
     throw 'Anonymous denial requires a hosted surface.'
 }

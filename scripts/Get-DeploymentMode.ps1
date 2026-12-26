@@ -4,7 +4,9 @@
 param(
     [string]$ComputeKind,
     [string]$WebKind,
-    [string]$DashboardPackageMode
+    [string]$DashboardPackageMode,
+    [switch]$ProvisioningInputs,
+    [hashtable]$SelectedEnvironment
 )
 
 Set-StrictMode -Version Latest
@@ -26,26 +28,22 @@ function Get-ConfigurationValue {
         return $ExplicitValue
     }
 
-    $processResolved = [Environment]::GetEnvironmentVariable($ResolvedName, 'Process')
-    if (-not [string]::IsNullOrWhiteSpace($processResolved)) {
-        return $processResolved
+    # Provisioning consumes the raw selectors, even when azd still has previous outputs.
+    $names = if ($ProvisioningInputs) { $RawName } else { $ResolvedName, $RawName }
+    foreach ($name in $names) {
+        $value = Get-EnvironmentValue -Name $name
+        if ($null -ne $SelectedEnvironment -and $SelectedEnvironment.ContainsKey($name) -and
+            $value -ine $SelectedEnvironment[$name]) {
+            throw 'Conflicting process and azd modes for the deployment smoke policy.'
+        }
+        if ($value) { return $value }
     }
-
-    $azdValues = Get-AzdEnvironmentValues
-    if ($azdValues.ContainsKey($ResolvedName) -and -not [string]::IsNullOrWhiteSpace([string]$azdValues[$ResolvedName])) {
-        return [string]$azdValues[$ResolvedName]
-    }
-
-    $processRaw = [Environment]::GetEnvironmentVariable($RawName, 'Process')
-    if (-not [string]::IsNullOrWhiteSpace($processRaw)) {
-        return $processRaw
-    }
-
-    if ($azdValues.ContainsKey($RawName) -and -not [string]::IsNullOrWhiteSpace([string]$azdValues[$RawName])) {
-        return [string]$azdValues[$RawName]
-    }
-
     return $null
+}
+
+# Use one selected snapshot for all selectors when Deploy has already refreshed it.
+if ($PSBoundParameters.ContainsKey('SelectedEnvironment')) {
+    $script:AzdEnvironmentValues = $SelectedEnvironment
 }
 
 $effectiveComputeKind = Get-ConfigurationValue -ExplicitValue $ComputeKind -ResolvedName 'computeKindResolved' -RawName 'COMPUTE_KIND'

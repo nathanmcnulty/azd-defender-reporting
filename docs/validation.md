@@ -96,6 +96,14 @@ combined with `-RunSmokeTest -RequireManagedHostedAuth` before provisioning or
 publication. Run the managed anonymous smoke without a bearer and verify the
 viewer separately. Existing externally managed auth choices remain in effect.
 
+Preflight uses the raw compute, web and package inputs for a new provision.
+With `-SkipProvision`, current resolved outputs take precedence. Deploy checks
+the selected inputs again before provisioning and refreshes the effective mode
+and managed auth choice before publication and before smoke. A conflicting
+selection or failed azd read stops the next stage. A previous non-hosted output
+cannot turn managed anonymous enforcement on a new hosted route into a
+reachability check.
+
 ### Expected hosted report
 
 For offline synthetic validation, obtain the expected fingerprint from the

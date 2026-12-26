@@ -1135,6 +1135,129 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                 $global:pub.Writes.Count | Should -Be 0
             }
 
+            It 'uses fresh hosted outputs for <Kind> <Mode> <Case>' -ForEach @(
+                foreach ($kind in 'functionapp','automation') {
+                    foreach ($case in 'public','challenge','redirect','viewer','external viewer','incompatible') {
+                        @{ Kind=$kind; Mode=$(if ($kind -eq 'automation') { 'dual' } else { 'auto' }); Case=$case }
+                    }
+                }
+            ) {
+                Set-Alias azd $nativeAzd
+                $env:COMPUTE_KIND = $Kind
+                $env:DASHBOARD_PACKAGE_MODE = $Mode
+                $env:SKIP_HOSTED_AUTH_SETUP = [string]($Case -eq 'external viewer')
+                $scope = Get-Content "$azdFixture/values"
+                $package = if ($Mode -eq 'auto') { 'hosted' } else { 'dual' }
+                Set-Content "$azdFixture/values" ($scope + 'webKindResolved=none' + 'dashboardPackageModeResolved=selfcontained')
+                Set-Content "$azdFixture/after-provision" ($scope + "computeKindResolved=$Kind" + 'webKindResolved=containerapp' + "dashboardPackageModeResolved=$package")
+                $flags = @{ RequireManagedHostedAuth=($Case -ne 'viewer') }
+                $probe = $global:pub.Probe
+                $viewer = $Case -in 'viewer','external viewer','incompatible'
+                if ($viewer) {
+                    $flags.AccessToken = 'synthetic-marker'
+                    $flags.ExpectedHostedReportSha256 = $expected[$Kind].ReportSha256
+                } else {
+                    $probe.Header = ''
+                    if ($Case -eq 'challenge') { $probe.Status = 401 }
+                    if ($Case -eq 'redirect') { $probe.Status = 302; $probe.Location = '/.auth/login/aad' }
+                }
+                $run = { & "$root/scripts/Deploy.ps1" @target @flags -ResourceGroupName rg -RunSmokeTest }
+                if ($Case -eq 'incompatible') {
+                    $run | Should -Throw '*Anonymous denial cannot be tested with a bearer*'
+                    @(Get-Content "$azdFixture/calls" | Where-Object { $_ -eq 'provision' }).Count | Should -Be 0
+                    $global:pub.ValidationCalls | Should -Be 0
+                    $global:pub.PublishCalls | Should -Be 0
+                    $global:pub.Cli.Count | Should -Be 0
+                    $probe.Calls.Count | Should -Be 0
+                    return
+                }
+                if ($Case -eq 'public') {
+                    $failure = $run | Should -Throw '*UnexpectedStatus*' -PassThru
+                    $observation = $failure.Exception.Data['HostedObservation']
+                    $observation.HttpStatusCode | Should -Be 200
+                    $observation.Reason | Should -BeExactly 'UnexpectedStatus'
+                } else {
+                    $observation = (& $run).HostedObservation
+                    $reason = if ($viewer) { 'ReportMatched' } elseif ($Case -eq 'redirect') { 'ManagedLoginRedirect' } else { 'AnonymousDenied' }
+                    $observation.Reason | Should -BeExactly $reason
+                }
+                $observation.ComputeKind | Should -BeExactly $Kind
+                $observation.ReportVerified | Should -Be $viewer
+                $probe.Calls.Count | Should -Be $(if ($viewer) { 7 } else { 1 })
+                $global:pub.PublishCalls | Should -Be 1
+                @(Get-Content "$azdFixture/calls" | Where-Object { $_ -eq 'provision' }).Count | Should -Be 1
+            }
+
+            It 'stops before <Stage> when <Setting> changes' -ForEach @(
+                foreach ($stage in 'publish','smoke') {
+                    foreach ($setting in 'webKindResolved=none','computeKindResolved=automation','dashboardPackageModeResolved=selfcontained','SKIP_HOSTED_AUTH_SETUP=true') {
+                        @{ Stage=$stage; Setting=$setting }
+                    }
+                }
+            ) {
+                Set-Alias azd $nativeAzd
+                $scope = Get-Content "$azdFixture/values"
+                $global:pub.Probe.Header = ''
+                $global:pub.Probe.Status = 401
+                if ($Stage -eq 'publish') {
+                    Set-Content "$azdFixture/after-provision" ($scope + $Setting)
+                } else {
+                    Set-Content "$azdFixture/after-publish" ($scope + $Setting)
+                    Add-Content "$root/scripts/Publish-Deployment.ps1" 'Copy-Item "$env:ASTRA_AZD_FIXTURE/after-publish" "$env:ASTRA_AZD_FIXTURE/values" -Force'
+                }
+                { & "$root/scripts/Deploy.ps1" @target -ResourceGroupName rg -RunSmokeTest -RequireManagedHostedAuth } |
+                    Should -Throw '*smoke policy*'
+                $global:pub.PublishCalls | Should -Be $(if ($Stage -eq 'publish') { 0 } else { 1 })
+                $global:pub.BlobReads | Should -Be 0
+                $global:pub.Probe.Calls.Count | Should -Be 0
+            }
+
+            It 'uses raw azd inputs when changing from hosted to non-hosted' {
+                Set-Alias azd $nativeAzd
+                $env:WEB_KIND = $null
+                $scope = (Get-Content "$azdFixture/values") + 'WEB_KIND=none'
+                Set-Content "$azdFixture/values" ($scope + 'webKindResolved=containerapp' + 'dashboardPackageModeResolved=hosted')
+                Set-Content "$azdFixture/after-provision" ($scope + 'webKindResolved=none' + 'dashboardPackageModeResolved=selfcontained')
+                $result = & "$root/scripts/Deploy.ps1" @target -ResourceGroupName rg -RunSmokeTest -RequireManagedHostedAuth
+                $result.DashboardBlobName | Should -BeExactly 'VulnerabilityDashboard.html'
+                $global:pub.PublishCalls | Should -Be 1
+                $global:pub.Probe.Calls.Count | Should -Be 0
+            }
+
+            It 'rejects a stale process override of the applied <Setting>' -ForEach @(
+                @{ Setting='webKindResolved'; ProcessValue='containerapp'; Applied='none' }
+                @{ Setting='SKIP_HOSTED_AUTH_SETUP'; ProcessValue='true'; Applied='false' }
+            ) {
+                Set-Alias azd $nativeAzd
+                [Environment]::SetEnvironmentVariable($Setting, $ProcessValue)
+                $scope = Get-Content "$azdFixture/values"
+                Set-Content "$azdFixture/after-provision" ($scope + "$Setting=$Applied")
+                { & "$root/scripts/Deploy.ps1" @target -ResourceGroupName rg -RunSmokeTest -RequireManagedHostedAuth } |
+                    Should -Throw '*Conflicting process and azd*'
+                $global:pub.PublishCalls | Should -Be 0
+                $global:pub.Probe.Calls.Count | Should -Be 0
+            }
+
+            It 'fails on unreadable post-provision output before publishing' {
+                Set-Alias azd $nativeAzd
+                Set-Content "$azdFixture/after-provision" '{invalid'
+                { & "$root/scripts/Deploy.ps1" @target -ResourceGroupName rg -RunSmokeTest -RequireManagedHostedAuth } |
+                    Should -Throw '*malformed JSON*'
+                $global:pub.PublishCalls | Should -Be 0
+                $global:pub.Probe.Calls.Count | Should -Be 0
+            }
+
+            It 'uses current resolved hosted policy when provisioning is skipped' {
+                Set-Alias azd $nativeAzd
+                $env:WEB_KIND = 'none'
+                Add-Content "$azdFixture/values" @('webKindResolved=containerapp','dashboardPackageModeResolved=hosted')
+                $global:pub.Probe.Header = ''
+                { & "$root/scripts/Deploy.ps1" @target -ResourceGroupName rg -RunSmokeTest -RequireManagedHostedAuth -SkipProvision } |
+                    Should -Throw '*UnexpectedStatus*'
+                $global:pub.PublishCalls | Should -Be 1
+                $global:pub.Probe.Calls.Count | Should -Be 1
+            }
+
             It 'preserves <Case> through normal Deploy' -ForEach @(
                 @{ Case='managed anonymous'; Managed=$true; External=$false; Viewer=$false }
                 @{ Case='separate viewer'; Managed=$false; External=$false; Viewer=$true }

@@ -38,17 +38,22 @@ if ($ManualOnly) {
     }
 }
 
-# Resolve the smoke policy once, before any provisioning or publication.
-$requireDenial = $false
-if ($RunSmokeTest -and -not $PlanOnly) {
-    $hasBearer = -not [string]::IsNullOrWhiteSpace($AccessToken)
-    $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
-    if ($RequireManagedHostedAuth -and $mode.RequiresHostedSurface) {
-        $skipAuthSetup = Resolve-BooleanString -Value (Get-EnvironmentValue -Name 'SKIP_HOSTED_AUTH_SETUP') -Default $false
-        $requireDenial = -not $skipAuthSetup
-        if ($requireDenial -and $hasBearer) {
-            throw 'Anonymous denial cannot be tested with a bearer. Run viewer verification separately.'
+function Get-DeploymentSmokePolicy {
+    param([hashtable]$Selection, [switch]$ProvisioningInputs)
+
+    $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1') -SelectedEnvironment $Selection -ProvisioningInputs:$ProvisioningInputs
+    $managed = $false
+    if ($mode.RequiresHostedSurface) {
+        $selectedSkip = Resolve-BooleanString -Value $Selection['SKIP_HOSTED_AUTH_SETUP'] -Default $false
+        $skip = Resolve-BooleanString -Value $env:SKIP_HOSTED_AUTH_SETUP -Default $selectedSkip
+        if ($Selection.ContainsKey('SKIP_HOSTED_AUTH_SETUP') -and $skip -ne $selectedSkip) {
+            throw 'Conflicting process and azd auth choices for the deployment smoke policy.'
         }
+        $managed = -not $skip
+    }
+    $hasBearer = -not [string]::IsNullOrWhiteSpace($AccessToken)
+    if ($RequireManagedHostedAuth -and $managed -and $hasBearer) {
+        throw 'Anonymous denial cannot be tested with a bearer. Run viewer verification separately.'
     }
     if ($mode.RequiresHostedSurface -and $mode.EffectivePackageMode -in @('hosted','dual')) {
         if (($hasBearer -or $ExpectedHostedReportSha256) -and
@@ -58,6 +63,45 @@ if ($RunSmokeTest -and -not $PlanOnly) {
     } elseif ($ExpectedHostedReportSha256) {
         throw 'Expected hosted report SHA-256 requires a hosted split-assets report.'
     }
+    return [pscustomobject]@{
+        Mode = "$($mode.ComputeKind)/$($mode.WebKind)/$($mode.EffectivePackageMode)"
+        Managed = $managed
+        RequireDenial = $RequireManagedHostedAuth -and $managed
+    }
+}
+
+function Get-VerifiedSmokePolicy {
+    param([hashtable]$Selection, [switch]$ProvisioningInputs)
+
+    $current = Get-DeploymentSmokePolicy -Selection $Selection -ProvisioningInputs:$ProvisioningInputs
+    if ($current.Mode -cne $intent.Mode -or $current.Managed -ne $intent.Managed) {
+        throw 'Deployment smoke policy changed. Verify the selected mode and auth choice before continuing.'
+    }
+    return $current
+}
+
+function Get-SmokeEnvironment {
+    # Explicit targets can run without azd. Never substitute defaults for a failed azd read.
+    $hasAzd = $null -ne (Get-Command -Name 'azd' -ErrorAction SilentlyContinue)
+    return Get-AzdEnvironmentValues -Refresh -RequireSuccessfulRead:$hasAzd
+}
+
+function Get-CurrentSmokePolicy {
+    if ($SkipProvision) {
+        $selection = Get-SmokeEnvironment
+    } else {
+        $selection = Get-VerifiedAzdSelection
+        if ($selection['AZURE_RESOURCE_GROUP'] -ine $resolvedResourceGroupName) {
+            throw 'The selected azd resource group changed after provisioning.'
+        }
+    }
+    return Get-VerifiedSmokePolicy -Selection $selection
+}
+
+if ($RunSmokeTest -and -not $PlanOnly) {
+    # With no provision stage the current resolved outputs are already authoritative.
+    $initial = Get-SmokeEnvironment
+    $intent = Get-DeploymentSmokePolicy -Selection $initial -ProvisioningInputs:(-not $SkipProvision)
 }
 
 Initialize-PublishTarget -SubscriptionId $SubscriptionId -TenantId $TenantId
@@ -86,6 +130,9 @@ if (-not $SkipProvision -or $PlanOnly) {
         throw 'The selected azd resource group must match the explicit resource group before provisioning.'
     }
 
+    if ($RunSmokeTest -and -not $PlanOnly) {
+        Get-VerifiedSmokePolicy -Selection $selected -ProvisioningInputs | Out-Null
+    }
     & azd @provisionArguments
     if ($LASTEXITCODE -ne 0) {
         throw "azd $($provisionArguments -join ' ') failed."
@@ -112,6 +159,7 @@ if (-not $SkipPublish) {
     if ([string]::IsNullOrWhiteSpace($resolvedResourceGroupName)) {
         throw 'ResourceGroupName could not be resolved after provisioning.'
     }
+    if ($RunSmokeTest) { Get-CurrentSmokePolicy | Out-Null }
     & (Join-Path $PSScriptRoot 'Publish-Deployment.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $resolvedResourceGroupName -ManualOnly:$ManualOnly
 }
 
@@ -119,7 +167,9 @@ if ($RunSmokeTest) {
     if ([string]::IsNullOrWhiteSpace($resolvedResourceGroupName)) {
         throw 'ResourceGroupName is required for live smoke testing.'
     }
-    $expectation = @{}
+    $policy = Get-CurrentSmokePolicy
+    $requireDenial = $policy.RequireDenial
+    $expectation = @{ ExpectedSmokeMode = $policy.Mode }
     if ($ExpectedHostedReportSha256) { $expectation.ExpectedHostedReportSha256 = $ExpectedHostedReportSha256 }
     & (Join-Path $PSScriptRoot 'Test-LiveDeployment.ps1') @expectation -SubscriptionId $SubscriptionId -TenantId $TenantId `
         -ResourceGroupName $resolvedResourceGroupName -AccessToken $AccessToken `
