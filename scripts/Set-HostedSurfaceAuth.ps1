@@ -65,24 +65,20 @@ function Resolve-SecurityGroupDefinition {
 
     $parsedGuid = [guid]::Empty
     if ([guid]::TryParse($Group, [ref]$parsedGuid)) {
-        $groupResult = Invoke-AzRestJson -Method GET -Url "$graphApiBaseUrl/v1.0/groups/${Group}?`$select=id,displayName"
-
-        return [PSCustomObject]@{
-            Id = [string]$groupResult.id
-            DisplayName = [string]$groupResult.displayName
+        $groupResult = Get-ManagedAuthObject -Url "$graphApiBaseUrl/v1.0/groups/$($parsedGuid.ToString('D'))?`$select=id,displayName,securityEnabled"
+        Assert-ManagedObjectId $groupResult.id
+        if ([guid]$groupResult.id -ne $parsedGuid -or $groupResult.securityEnabled -isnot [bool] -or -not $groupResult.securityEnabled) {
+            throw 'The requested Entra security group could not be verified.'
         }
+        return [PSCustomObject]@{ Id = $groupResult.id; DisplayName = [string]$groupResult.displayName }
     }
 
     $query = Join-QueryParameter -Name '$filter' -Value ("displayName eq '$(Escape-ODataStringLiteral $Group)'")
-    $groupMatches = @((Invoke-AzRestJson -Method GET -Url "$graphApiBaseUrl/v1.0/groups?$query&`$select=id,displayName").value)
-
-    if ($groupMatches.Count -eq 0) {
-        throw "No Entra ID group found with display name '$Group'. Pass the group object ID or a unique display name, or opt out with -SkipAuthSetup."
-    }
-
-    if ($groupMatches.Count -gt 1) {
-        $groupSummary = $groupMatches | ForEach-Object { '{0} ({1})' -f $_.displayName, $_.id }
-        throw "Multiple Entra ID groups matched '$Group': $($groupSummary -join ', '). Pass the group object ID explicitly."
+    $groupMatches = Get-ManagedAuthCandidates -Url "$graphApiBaseUrl/v1.0/groups?$query&`$select=id,displayName,securityEnabled"
+    if ($groupMatches.Count -ne 1 -or
+        $groupMatches[0].displayName -isnot [string] -or -not $groupMatches[0].displayName.Equals($Group, [StringComparison]::OrdinalIgnoreCase) -or
+        $groupMatches[0].securityEnabled -isnot [bool] -or -not $groupMatches[0].securityEnabled) {
+        throw 'Expected one verified Entra security group. Pass the exact object ID.'
     }
 
     return [PSCustomObject]@{
@@ -126,22 +122,14 @@ function Resolve-ExistingApplication {
         (Join-QueryParameter -Name '$filter' -Value ("displayName eq '$escapedName'")), `
         (Join-QueryParameter -Name '$select' -Value 'id,appId,displayName,web,requiredResourceAccess')
 
-    $applicationsResponse = Invoke-AzRestJson -Method GET -Url $queryUrl
-    $existingApps = @($applicationsResponse.value)
+    $existingApps = Get-ManagedAuthCandidates -Url $queryUrl
     $redirectMatchedApps = @($existingApps | Where-Object { @($_.web.redirectUris) -contains $RedirectUri })
-
-    if ($redirectMatchedApps.Count -gt 1) {
-        $candidateAppIds = ($redirectMatchedApps | ForEach-Object { $_.appId }) -join ', '
-        throw "Multiple Entra app registrations named '$DisplayName' already include redirect URI '$RedirectUri': $candidateAppIds. Clean up duplicates or pass -AppRegistrationDisplayName explicitly."
-    }
 
     if ($redirectMatchedApps.Count -eq 1) {
         return $redirectMatchedApps[0]
     }
-
     if ($existingApps.Count -gt 1) {
-        $candidateAppIds = ($existingApps | ForEach-Object { $_.appId }) -join ', '
-        throw "Multiple Entra app registrations named '$DisplayName' were found: $candidateAppIds. Clean up duplicates or pass -AppRegistrationDisplayName explicitly."
+        throw 'Ambiguous managed Entra application. Specify a unique registration display name.'
     }
 
     if ($existingApps.Count -eq 1) {
@@ -164,6 +152,10 @@ function Ensure-ApplicationRegistration {
     $existingRedirectUris = @()
     if ($null -ne $existingApplication -and $null -ne $existingApplication.web) {
         $existingRedirectUris = @($existingApplication.web.redirectUris)
+        if ($existingRedirectUris.Count) {
+            # The publisher preserves existing redirects. Refuse to modify a shared registration.
+            Assert-SingleAuthValue $existingRedirectUris $RedirectUri
+        }
     }
 
     $appBody = @{
@@ -191,8 +183,15 @@ function Ensure-ApplicationRegistration {
         return Invoke-AzRestJson -Method POST -Url "$graphApiBaseUrl/v1.0/applications" -Body $appBody
     }
 
+    Assert-ManagedObjectId $existingApplication.appId
     Invoke-AzRestJson -Method PATCH -Url "$graphApiBaseUrl/v1.0/applications/$($existingApplication.id)" -Body $appBody | Out-Null
-    return Invoke-AzRestJson -Method GET -Url "$graphApiBaseUrl/v1.0/applications/$($existingApplication.id)"
+    $updated = Get-ManagedAuthObject -Url "$graphApiBaseUrl/v1.0/applications/$($existingApplication.id)?`$select=id,appId"
+    Assert-ManagedObjectId $updated.id
+    Assert-ManagedObjectId $updated.appId
+    if ($updated.id -ne $existingApplication.id -or $updated.appId -ne $existingApplication.appId) {
+        throw 'Managed application identity changed after update.'
+    }
+    return $updated
 }
 
 function Ensure-ServicePrincipal {
@@ -206,12 +205,10 @@ function Ensure-ServicePrincipal {
         $graphApiBaseUrl, `
         (Join-QueryParameter -Name '$filter' -Value ("appId eq '$AppClientId'")), `
         (Join-QueryParameter -Name '$select' -Value 'id,appId,appRoleAssignmentRequired')
-    $servicePrincipalResponse = Invoke-AzRestJson -Method GET -Url $queryUrl
-    $servicePrincipals = @($servicePrincipalResponse.value)
+    $servicePrincipals = Get-ManagedAuthCandidates -Url $queryUrl
 
     if ($servicePrincipals.Count -gt 1) {
-        $candidateSpIds = ($servicePrincipals | ForEach-Object { $_.id }) -join ', '
-        throw "Multiple service principals were found for appId '$AppClientId': $candidateSpIds."
+        throw 'Multiple enterprise applications matched the managed client ID.'
     }
 
     if ($servicePrincipals.Count -eq 1) {
@@ -289,16 +286,7 @@ function Ensure-SecurityGroupAssignment {
         [string]$SecurityGroupId
     )
 
-    $assignmentQueryUrl = '{0}/v1.0/servicePrincipals/{1}/appRoleAssignedTo?{2}' -f `
-        $graphApiBaseUrl, `
-        $ServicePrincipalObjectId, `
-        (Join-QueryParameter -Name '$select' -Value 'id,principalId')
-    $existingAssignments = @(@((Invoke-AzRestJson -Method GET -Url $assignmentQueryUrl).value) | Where-Object {
-        [string]$_.principalId -eq $SecurityGroupId
-    })
-    if ($existingAssignments.Count -gt 0) {
-        return
-    }
+    if (Test-ExactGroupAssignment $ServicePrincipalObjectId $SecurityGroupId) { return }
 
     $assignmentBody = @{
         principalId = $SecurityGroupId
@@ -373,7 +361,7 @@ $resolvedAppRegistrationDisplayName = Resolve-AppRegistrationDisplayName `
 
 # SubscriptionId and TenantId are the validated explicit selectors.
 
-$containerApp = Get-AzCliJson -Arguments @(
+$containerAppArguments = @(
     'resource', 'show',
     '--resource-group', $ResourceGroupName,
     '--resource-type', 'Microsoft.App/containerApps',
@@ -382,6 +370,7 @@ $containerApp = Get-AzCliJson -Arguments @(
     '--output', 'json'
 )
 
+$containerApp = Get-AzCliJson -Arguments $containerAppArguments
 if ($null -eq $containerApp -or [string]::IsNullOrWhiteSpace([string]$containerApp.fqdn)) {
     throw "Container App '$ContainerAppName' was not found in resource group '$ResourceGroupName' or does not expose an ingress FQDN."
 }
@@ -421,6 +410,12 @@ if ($resolvedSkipAuthSetup) {
     return
 }
 
+. (Join-Path $PSScriptRoot 'ManagedHostedAuth.ps1')
+$expectedHost = '\A' + [regex]::Escape($ContainerAppName) + '(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.azurecontainerapps\.io\z'
+if ($containerApp.fqdn -isnot [string] -or $containerApp.fqdn -notmatch $expectedHost -or $containerApp.fqdn.Length -gt 253) {
+    throw 'Container App ingress does not match the approved public-cloud endpoint.'
+}
+
 if ([string]::IsNullOrWhiteSpace($resolvedSecurityGroup)) {
     Write-Warning 'HOSTED_AUTH_SECURITY_GROUP was not provided. Hosted Easy Auth will be configured for tenant-wide authenticated-user access instead of security-group restriction.'
 
@@ -443,7 +438,12 @@ if ($PlanOnly) {
 }
 
 $application = Ensure-ApplicationRegistration -DisplayName $resolvedAppRegistrationDisplayName -RedirectUri $redirectUri
+Assert-ManagedObjectId $application.id
+Assert-ManagedObjectId $application.appId
 $servicePrincipal = Ensure-ServicePrincipal -AppClientId ([string]$application.appId)
+Assert-ManagedObjectId $servicePrincipal.id
+Assert-ManagedObjectId $servicePrincipal.appId
+if ($servicePrincipal.appId -ne $application.appId) { throw 'Enterprise application client ID mismatch.' }
 Ensure-DelegatedPermissionGrant -ServicePrincipalObjectId ([string]$servicePrincipal.id) -AppClientId ([string]$application.appId)
 Ensure-ServicePrincipalAssignmentRequirement -ServicePrincipalObjectId ([string]$servicePrincipal.id) -Required ($null -ne $securityGroupDefinition)
 if ($null -ne $securityGroupDefinition) {
@@ -456,10 +456,13 @@ $authConfigPayload = @{
             enabled = $true
         }
         globalValidation = @{
+            requireAuthentication = $true
+            redirectToProvider = 'azureactivedirectory'
             unauthenticatedClientAction = 'RedirectToLoginPage'
         }
         identityProviders = @{
             azureActiveDirectory = @{
+                enabled = $true
                 registration = @{
                     openIdIssuer = "https://login.microsoftonline.com/$tenantId/v2.0"
                     clientId = [string]$application.appId
@@ -474,6 +477,9 @@ $authConfigPayload = @{
 
 Invoke-AzRestJson -Method PUT -Url $authConfigUrl -Body $authConfigPayload | Out-Null
 
-$result.AppRegistrationClientId = [string]$application.appId
-$result.CurrentAuthEnabled = $true
+$verified = Get-VerifiedManagedAuthState -ClientId $application.appId -ApplicationId $application.id `
+    -PrincipalId $servicePrincipal.id -GroupId $result.SecurityGroupId
+
+$result.AppRegistrationClientId = $verified.ClientId
+$result.CurrentAuthEnabled = $verified.Enabled
 $result

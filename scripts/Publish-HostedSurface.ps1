@@ -175,6 +175,10 @@ if ($PlanOnly) {
     return
 }
 
+if (-not $resolvedSkipAuthSetup -and -not $containerAppUrl.Equals($authResult.ContainerAppUrl, [StringComparison]::Ordinal)) {
+    throw 'Managed hosted auth ingress changed before the hosted probe.'
+}
+
 $expectedStatusCodes = switch ([string]$authResult.ValidationExpectation) {
     'RedirectOrAuthChallenge' { @(301, 302, 303, 307, 308, 401, 403) }
     'Anonymous200' { @(200) }

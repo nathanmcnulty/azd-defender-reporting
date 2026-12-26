@@ -10,7 +10,7 @@ BeforeAll {
     $script:tenant = '22222222-2222-4222-8222-222222222222'
     $script:target = @{ SubscriptionId = $subscription; TenantId = $tenant }
     $script:saved = @{}
-    foreach ($name in @('ASTRA_AZD_FIXTURE','SKIP_HOSTED_AUTH_SETUP','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOURCE_GROUP','COMPUTE_KIND','WEB_KIND','DASHBOARD_PACKAGE_MODE','computeKindResolved','webKindResolved','dashboardPackageModeResolved','CI','DEFENDER_REPORTING_PATH','DEFENDER_REPORTING_REPO','DEFENDER_REPORTING_REF')) {
+    foreach ($name in @('ASTRA_AZD_FIXTURE','HOSTED_AUTH_SECURITY_GROUP','HOSTED_AUTH_APP_DISPLAY_NAME','SKIP_HOSTED_AUTH_SETUP','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOURCE_GROUP','COMPUTE_KIND','WEB_KIND','DASHBOARD_PACKAGE_MODE','computeKindResolved','webKindResolved','dashboardPackageModeResolved','CI','DEFENDER_REPORTING_PATH','DEFENDER_REPORTING_REPO','DEFENDER_REPORTING_REF')) {
         $script:saved[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $null)
     }
@@ -212,14 +212,45 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
             return @{StatusCode=200; Headers=@{'Content-Length'=@('1')}}
         }
         if($Method -ne 'Get'){$global:pub.Writes.Add("HTTP $Method $Uri")}
-        $value = if($Uri -match '/authConfigs/'){@{properties=@{platform=@{enabled=$false};identityProviders=$null}}}
-            elseif($Uri -match '/applications' -and $Method -eq 'GET'){@{value=@()}}
-            elseif($Uri -match '/servicePrincipals\?' -and $Uri -match '00000003'){@{value=@(@{id='graph-sp'})}}
-            elseif($Uri -match '/servicePrincipals\?' -or $Uri -match '/oauth2PermissionGrants\?' -or $Uri -match '/appRoleAssignedTo\?'){@{value=@()}}
-            elseif($Uri -match '/applications'){@{id='app';appId='33333333-3333-4333-8333-333333333333'}}
-            elseif($Uri -match '/servicePrincipals'){@{id='sp';appId='33333333-3333-4333-8333-333333333333'}}
-            else{@{}}
-        return @{StatusCode=200;Content=($value|ConvertTo-Json -Depth 10)}
+        $auth = $global:pub.Auth
+        if ($Uri -match '/authConfigs/' -or $Uri.StartsWith('https://graph.microsoft.com/')) {
+            if ($MaximumRedirection -ne 0 -or $Headers.Authorization -ne 'Bearer fixture-not-a-credential') { throw 'Unsafe auth dispatch.' }
+            $graph = 'https://graph.microsoft.com/v1.0'
+            $value = if ($Uri -eq $auth.Url) {
+                if ($Method -eq 'PUT') {
+                    $auth.Applied = $true
+                    if ($auth.MoveHost) { $global:pub.Fqdn = 'ca.changed.westus.azurecontainerapps.io' }
+                    @{ accepted = $true }
+                }
+                elseif (-not $auth.Applied) { @{properties=@{platform=@{enabled=$false};identityProviders=$null}} }
+                elseif ($auth.FailRead) { return @{StatusCode=403;Content='private-fixture-response'} }
+                else { $auth.Config }
+            }
+            elseif ($Uri -like "$graph/groups/*") { $auth.Group }
+            elseif ($Uri.StartsWith("$graph/groups?")) { @{value=@($auth.Group)} }
+            elseif ($Uri.StartsWith("$graph/applications?")) { $auth.Apps }
+            elseif ($Uri -eq "$graph/applications") { @{id=$auth.AppId;appId=$auth.ClientId} }
+            elseif ($Uri.StartsWith("$graph/applications/$($auth.AppId)?")) {
+                if ($auth.Applied) { $auth.App } else { $auth.Updated }
+            }
+            elseif ($Uri -match '/servicePrincipals\?' -and $Uri -match '00000003') { @{value=@(@{id='graph-sp'})} }
+            elseif ($Uri -match '/servicePrincipals\?|/oauth2PermissionGrants\?') { @{value=@()} }
+            elseif ($Uri -eq "$graph/servicePrincipals") { @{id=$auth.SpId;appId=$auth.ClientId} }
+            elseif ($Uri.StartsWith("$graph/servicePrincipals/$($auth.SpId)?")) { $auth.Sp }
+            elseif ($Uri.StartsWith($auth.Collection + '?')) {
+                $auth.PagesRead++
+                $pages = if ($auth.Applied) { $auth.After } else { $auth.Before }
+                $index = [int]($Uri -eq $auth.Next)
+                $page = @($pages)[$index]
+                if ($page -is [string]) { return @{StatusCode=200;Content=$page} }
+                if ($auth.Applied -and $auth.Partial) { return @{StatusCode=206;Content=($page | ConvertTo-Json -Depth 8)} }
+                $page
+            }
+            elseif ($Method -ne 'GET') { @{} }
+            else { throw 'Unexpected Graph read.' }
+            return @{StatusCode=200;Content=($value | ConvertTo-Json -Depth 10)}
+        }
+        return @{StatusCode=200;Content='{}'}
     }
 }
 BeforeEach {
@@ -242,6 +273,36 @@ BeforeEach {
     $global:pub.BlobReads = 0
     $global:pub.Fqdn = 'ca.fixture.westus.azurecontainerapps.io'
     $global:pub.BlobEndpoint = 'https://reportstore.blob.core.windows.net/'
+    $armId = "/subscriptions/$subscription/resourceGroups/rg/providers/Microsoft.App/containerApps/ca/authConfigs/current"
+    $client = '33333333-3333-4333-8333-333333333333'
+    $appId = '44444444-4444-4444-8444-444444444444'
+    $spId = '55555555-5555-4555-8555-555555555555'
+    $group = '66666666-6666-4666-8666-666666666666'
+    $collection = "https://graph.microsoft.com/v1.0/servicePrincipals/$spId/appRoleAssignedTo"
+    $assignment = @{
+        id='fixture'; principalType='Group'; principalId=$group; resourceId=$spId
+        appRoleId='00000000-0000-0000-0000-000000000000'
+    }
+    $global:pub.Auth = @{
+        Url="https://management.azure.com$($armId)?api-version=2024-03-01"
+        MoveHost=$false; FailRead=$false; Partial=$false; Applied=$false; AppId=$appId; ClientId=$client; SpId=$spId
+        Config=@{id=$armId;properties=@{
+            platform=@{enabled=$true}
+            globalValidation=@{requireAuthentication=$true;unauthenticatedClientAction='RedirectToLoginPage';redirectToProvider='AzureActiveDirectory'}
+            identityProviders=@{azureActiveDirectory=@{
+                enabled=$true
+                registration=@{clientId=$client;openIdIssuer="https://login.microsoftonline.com/$tenant/v2.0"}
+                validation=@{allowedAudiences=@($client)}
+            }}
+        }}
+        Apps=@{value=@()}; Updated=@{id=$appId;appId=$client}
+        App=@{id=$appId;appId=$client;signInAudience='AzureADMyOrg';web=@{redirectUris=@("https://$($global:pub.Fqdn)/.auth/login/aad/callback")}}
+        Sp=@{id=$spId;appId=$client;appRoleAssignmentRequired=$false}
+        Group=@{id=$group;displayName='Fixture Viewers';securityEnabled=$true}
+        Collection=$collection; Next=($collection + '?%24skiptoken=opaque%2Bpage%3D'); PagesRead=0
+        Before=@(@{value=@()}); After=@(@{value=@($assignment)})
+    }
+
     Remove-Item "$azdFixture/calls", "$azdFixture/failure", "$azdFixture/stderr", "$azdFixture/after-provision" -ErrorAction SilentlyContinue
     Set-Content "$azdFixture/values" -Value '{}'
     $env:SKIP_HOSTED_AUTH_SETUP = $null
@@ -558,6 +619,173 @@ AfterAll {
         $result.HostedSurfacePlan.AuthManagementMode | Should -Be 'Managed'
         $global:pub.Writes.Count | Should -Be 0
         $global:pub.Reads | Should -BeGreaterThan 4
+    }
+    Context 'Managed hosted auth readback' {
+        BeforeEach {
+            $auth = $global:pub.Auth
+            $params = $target + @{ResourceGroupName='rg';ContainerAppName='ca';WarningAction='SilentlyContinue'}
+            $entry = "$root/scripts/Set-HostedSurfaceAuth.ps1"
+        }
+        It 'requires authentication and reads back tenant-wide policy after the existing PUT' {
+            $result = & $entry @params
+            $result.CurrentAuthEnabled | Should -BeTrue
+            $result.AuthAccessScope | Should -Be 'TenantWide'
+            $auth.PagesRead | Should -Be 0
+            $calls = @($global:pub.Requests | Where-Object Uri -EQ $auth.Url)
+            ($calls.Method -join ',') | Should -Be 'GET,PUT,GET'
+            $payload = ($calls[1].Body | ConvertFrom-Json).properties
+            $payload.globalValidation.requireAuthentication | Should -BeTrue
+            $payload.globalValidation.redirectToProvider | Should -BeExactly 'azureactivedirectory'
+            $payload.identityProviders.azureActiveDirectory.enabled | Should -BeTrue
+            $global:pub.Writes.Count | Should -Be 5
+        }
+        It 'checks the new restricted grant independently after apply' {
+            $auth.Sp.appRoleAssignmentRequired = $true
+            $result = & $entry @params -SecurityGroup 'Fixture Viewers'
+            $result.CurrentAuthEnabled | Should -BeTrue
+            $result.AuthAccessScope | Should -Be 'SecurityGroupRestricted'
+            $auth.PagesRead | Should -Be 2
+            $global:pub.Writes.Count | Should -Be 6
+            $global:pub.Writes[-1] | Should -Be "HTTP PUT $($auth.Url)"
+        }
+        It 'finds the exact assignment on page two before and after apply without another grant' {
+            $auth.Sp.appRoleAssignmentRequired = $true
+            $auth.Before = $auth.After = @(@{value=@();'@odata.nextLink'=$auth.Next},$auth.After[0])
+            $result = & $entry @params -SecurityGroup $auth.Group.id
+            $result.CurrentAuthEnabled | Should -BeTrue
+            $auth.PagesRead | Should -Be 4
+            $global:pub.Writes.Count | Should -Be 5
+        }
+        It 'does no managed apply or Graph read for <Mode>' -ForEach @(@{Mode='PlanOnly'},@{Mode='SkipAuthSetup'}) {
+            $params[$Mode] = $true
+            $result = & $entry @params
+            $result.CurrentAuthEnabled | Should -BeFalse
+            $global:pub.Writes.Count | Should -Be 0
+            @($global:pub.Requests | Where-Object Uri -Match 'graph.microsoft.com').Count | Should -Be 0
+        }
+        It 'rejects <_> after a successful PUT' -ForEach @(
+            'ArmId','Ingress','ReadDenied','Platform','MissingRequirement','Anonymous','StringTrue','ArrayPlatform','Action','RedirectProvider',
+            'Exclusion','AdditionalProvider','DisabledEntra','Issuer','Client','Audience','ExtraAudience','ScalarAudience',
+            'Application','ApplicationClient','MultiTenant','CallbackCase','ExtraCallback','SpaCallback',
+            'Principal','PrincipalClient','TenantPolicy','UntypedPolicy','MissingPolicy'
+        ) {
+            $properties = $auth.Config.properties
+            $validation = $properties.globalValidation
+            $aad = $properties.identityProviders.azureActiveDirectory
+            $Fault = $_
+            switch ($Fault) {
+                ArmId { $auth.Config.id = $auth.Config.id.Replace('/ca/', '/other/') }
+                Ingress { $auth.MoveHost = $true }
+                ReadDenied { $auth.FailRead = $true }
+                Platform { $properties.platform.enabled = $false }
+                MissingRequirement { $validation.Remove('requireAuthentication') }
+                Anonymous { $validation.requireAuthentication = $false }
+                StringTrue { $validation.requireAuthentication = 'true' }
+                ArrayPlatform { $properties.platform = @($properties.platform) }
+                Action { $validation.unauthenticatedClientAction = 'AllowAnonymous' }
+                RedirectProvider { $validation.redirectToProvider = 'other' }
+                Exclusion { $validation.excludedPaths = @('/data/*') }
+                AdditionalProvider { $properties.identityProviders.google = @{enabled=$true} }
+                DisabledEntra { $aad.enabled = $false }
+                Issuer { $aad.registration.openIdIssuer = "https://login.microsoftonline.com/$subscription/v2.0" }
+                Client { $aad.registration.clientId = $auth.SpId }
+                Audience { $aad.validation.allowedAudiences = @($auth.SpId) }
+                ExtraAudience { $aad.validation.allowedAudiences += $auth.SpId }
+                ScalarAudience { $aad.validation.allowedAudiences = $auth.ClientId }
+                Application { $auth.App.id = $auth.SpId }
+                ApplicationClient { $auth.App.appId = $auth.SpId }
+                MultiTenant { $auth.App.signInAudience = 'AzureADMultipleOrgs' }
+                CallbackCase { $auth.App.web.redirectUris[0] = $auth.App.web.redirectUris[0].Replace('callback','Callback') }
+                ExtraCallback { $auth.App.web.redirectUris += 'https://other.invalid' }
+                SpaCallback { $auth.App.spa = @{redirectUris=@('https://other.invalid')} }
+                Principal { $auth.Sp.id = $auth.AppId }
+                PrincipalClient { $auth.Sp.appId = $auth.AppId }
+                TenantPolicy { $auth.Sp.appRoleAssignmentRequired = $true }
+                UntypedPolicy { $auth.Sp.appRoleAssignmentRequired = 'false' }
+                MissingPolicy { $auth.Sp.Remove('appRoleAssignmentRequired') }
+            }
+            { & $entry @params } | Should -Throw 'Managed hosted auth readback failed for *Review applied state before retrying.'
+            $auth.Applied | Should -BeTrue
+            $global:pub.Writes.Count | Should -Be 5
+        }
+        It 'rejects restricted <_> after the grant and PUT' -ForEach @(
+            'Unrestricted','Missing','WrongGroup','User','WrongRole','WrongResource','Duplicate','LateExtra','Partial',
+            'ConflictingCount','MissingCollection','Scalar','DuplicateKey','ArrayRoot','NullLink','OffHost','OtherPrincipal','Filtered','Loop'
+        ) {
+            $auth.Sp.appRoleAssignmentRequired = $true
+            $page = $auth.After[0]
+            $grant = $page.value[0]
+            $Fault = $_
+            switch ($Fault) {
+                Unrestricted { $auth.Sp.appRoleAssignmentRequired = $false }
+                Missing { $page.value = @() }
+                WrongGroup { $grant.principalId = $auth.AppId }
+                User { $grant.principalType = 'User' }
+                WrongRole { $grant.appRoleId = $auth.AppId }
+                WrongResource { $grant.resourceId = $auth.AppId }
+                Duplicate { $page.value += $grant }
+                LateExtra {
+                    $page['@odata.nextLink'] = $auth.Next
+                    $extra = $grant.Clone()
+                    $extra.principalId = $auth.AppId
+                    $auth.After += @{value=@($extra)}
+                }
+                Partial { $auth.Partial = $true }
+                ConflictingCount { $page['@odata.count'] = 2 }
+                MissingCollection { $page.Remove('value') }
+                Scalar { $page.value = $grant }
+                DuplicateKey { $auth.After = @('{"value":[],"value":' + (ConvertTo-Json -InputObject $page.value) + '}') }
+                ArrayRoot { $auth.After = @('[' + ($page | ConvertTo-Json -Depth 5) + ']') }
+                NullLink { $page['@odata.nextLink'] = $null }
+                OffHost { $page['@odata.nextLink'] = $auth.Next.Replace('graph.microsoft.com','other.invalid') }
+                OtherPrincipal { $page['@odata.nextLink'] = $auth.Next.Replace($auth.SpId,$auth.AppId) }
+                Filtered { $page['@odata.nextLink'] = $auth.Next + '&$filter=private-fixture' }
+                Loop {
+                    $page['@odata.nextLink'] = $auth.Next
+                    $auth.After += @{value=@();'@odata.nextLink'=$auth.Next}
+                }
+            }
+            { & $entry @params -SecurityGroup $auth.Group.id } | Should -Throw 'Managed hosted auth readback failed for *Review applied state before retrying.'
+            $auth.Applied | Should -BeTrue
+            $global:pub.Writes.Count | Should -Be 6
+            if ($Fault -in 'LateExtra','Loop') { $auth.PagesRead | Should -Be 3 }
+            if ($Fault -in 'OffHost','OtherPrincipal','Filtered') {
+                @($global:pub.Requests | Where-Object Uri -Match 'skiptoken').Count | Should -Be 0
+            }
+        }
+        It 'binds an existing registration across patch and final readback' {
+            $auth.Apps.value = @($auth.App)
+            $result = & $entry @params
+            $result.AppRegistrationClientId | Should -Be $auth.ClientId
+            @($global:pub.Requests | Where-Object { $_.Uri -like "*/applications/$($auth.AppId)?*" -and $_.Method -eq 'GET' }).Count | Should -Be 2
+        }
+        It 'stops when an existing application changes identity after PATCH' {
+            $auth.Apps.value = @($auth.App)
+            $auth.Updated.id = $auth.SpId
+            { & $entry @params } | Should -Throw '*identity changed*'
+            $global:pub.Writes.Count | Should -Be 1
+        }
+        It 'rejects a shared registration before changing its callbacks' {
+            $auth.App.web.redirectUris += 'https://other.invalid'
+            $auth.Apps.value = @($auth.App)
+            { & $entry @params } | Should -Throw '*one matching value*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'rejects incomplete discovery before creating an application' {
+            $auth.Apps['@odata.nextLink'] = $auth.Next
+            { & $entry @params } | Should -Throw '*Incomplete*discovery*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'rejects a mismatched group before mutation' {
+            { & $entry @params -SecurityGroup $auth.SpId } | Should -Throw '*security group*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'does not attempt a grant or PUT with an incomplete prior inventory' {
+            $auth.Before[0]['@odata.nextLink'] = 'https://other.invalid/'
+            { & $entry @params -SecurityGroup $auth.Group.id } | Should -Throw '*complete group assignment inventory*'
+            $global:pub.Writes.Count | Should -Be 4
+            $auth.Applied | Should -BeFalse
+        }
     }
     It 'uses a tenant-bound Graph token for actual hosted auth mutations' {
         & "$root/scripts/Set-HostedSurfaceAuth.ps1" @target -ResourceGroupName rg -ContainerAppName ca | Out-Null

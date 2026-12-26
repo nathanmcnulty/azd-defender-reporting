@@ -324,6 +324,30 @@ paths. Tests do not authenticate or perform live writes. Passing source tests or
 is not publisher/Azure qualification; issue #20 and REPORT-002 retain the approved
 native deployment, workload, delivery and cleanup gates.
 
+### Managed hosted authentication
+
+Before publishing, confirm the viewer policy with the owner. Set
+`HOSTED_AUTH_SECURITY_GROUP` to the approved security group object ID or a
+unique name. Omitting the group selects tenant-wide authenticated access and
+requires a separate owner decision. Keep target and viewer identifiers private.
+
+Managed publication requests explicit `globalValidation.requireAuthentication`
+and the Entra login redirect. After the PUT the publisher checks the same app
+and ingress, reads `authConfigs/current`, and verifies the enabled platform and
+provider, tenant issuer, sole client audience and absence of path exclusions.
+It checks the single-tenant registration and exact callback, then the enterprise
+app's client ID and assignment requirement. Restricted mode also requires one
+default-role assignment to the approved group across all returned pages.
+Unexpected grants or callbacks stop publication. The publisher does not remove them.
+
+The pinned Bicep schema for `2024-03-01` does not declare
+`requireAuthentication`. Provider support and persistence remain unverified.
+An omitted field, incomplete read or mismatched policy stops the publisher.
+A failure after application can leave changes in place. Inspect the approved
+target privately before any retry. Planning and skipped auth setup provide no
+managed policy verification. A successful readback still needs separate
+viewer and workload evidence.
+
 For the hosted Easy Auth cells, use `Test-LiveDeployment.ps1 -RequireAnonymousDenial`
 with the exact target selectors and no bearer. This requires HTTP 401 or 403,
 records the exact Container App and storage resource IDs, and reads no response
