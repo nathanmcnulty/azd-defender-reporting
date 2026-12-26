@@ -13,14 +13,24 @@ param(
     [switch]$RunSmokeTest,
     [switch]$RequireManagedHostedAuth,
     [string]$AccessToken,
-    [string]$ExpectedHostedReportSha256
+    [string]$ExpectedHostedReportSha256,
+    [ValidateSet('AllowedViewer','DeniedViewer','WrongAudience', IgnoreCase = $false)][string]$ViewerScenario,
+    [string]$ExpectedHostedOrigin,
+    [string]$ExpectedContainerAppResourceId,
+    [switch]$SweepHostedProtection
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'Common-AzurePublish.ps1')
+. (Join-Path $PSScriptRoot 'HostedSmokePolicy.ps1')
 . (Join-Path $PSScriptRoot 'HostedAudience.ps1')
+
+if (($SweepHostedProtection -or $ViewerScenario -or $ExpectedHostedOrigin -or $ExpectedContainerAppResourceId) -and
+    (-not $RunSmokeTest -or $PlanOnly)) {
+    throw 'Hosted viewer inputs and protection sweeps require -RunSmokeTest without -PlanOnly.'
+}
 
 function Get-VerifiedAzdSelection {
     $selected = Get-AzdEnvironmentValues -RequireSuccessfulRead
@@ -51,13 +61,13 @@ function Get-DeploymentPolicy {
     if ($RequireManagedHostedAuth -and $managed -and $hasBearer) {
         throw 'Anonymous denial cannot be tested with a bearer. Run viewer verification separately.'
     }
-    if ($RunSmokeTest -and $mode.RequiresHostedSurface -and $mode.EffectivePackageMode -in @('hosted','dual')) {
-        if (($hasBearer -or $ExpectedHostedReportSha256) -and
-            (-not $hasBearer -or $ExpectedHostedReportSha256 -notmatch '\A[0-9a-f]{64}\z')) {
-            throw 'Hosted viewer smoke requires a bearer and an independently approved hosted report SHA-256.'
-        }
-    } elseif ($RunSmokeTest -and $ExpectedHostedReportSha256) {
-        throw 'Expected hosted report SHA-256 requires a hosted split-assets report.'
+    if ($RunSmokeTest) {
+        $group = if ($ResourceGroupName) { $ResourceGroupName } else { $Selection['AZURE_RESOURCE_GROUP'] }
+        $sub = if ($SubscriptionId) { $SubscriptionId } else { $Selection['AZURE_SUBSCRIPTION_ID'] }
+        Resolve-HostedSmokeScenario -Mode $mode -HasBearer $hasBearer -ViewerScenario $ViewerScenario `
+            -ExpectedHostedReportSha256 $ExpectedHostedReportSha256 -SweepHostedProtection $SweepHostedProtection `
+            -ExpectedHostedOrigin $ExpectedHostedOrigin -ExpectedContainerAppResourceId $ExpectedContainerAppResourceId `
+            -SubscriptionId $sub -ResourceGroupName $group | Out-Null
     }
     return [pscustomobject]@{
         Mode = "$($mode.ComputeKind)/$($mode.WebKind)/$($mode.EffectivePackageMode)"
@@ -177,7 +187,9 @@ if ($RunSmokeTest) {
     $policy = Get-CurrentDeploymentPolicy
     $requireDenial = $policy.RequireDenial
     $expectation = @{ ExpectedSmokeMode = $policy.Mode }
-    if ($ExpectedHostedReportSha256) { $expectation.ExpectedHostedReportSha256 = $ExpectedHostedReportSha256 }
+    foreach ($key in 'ExpectedHostedReportSha256','ViewerScenario','ExpectedHostedOrigin','ExpectedContainerAppResourceId','SweepHostedProtection') {
+        if ($PSBoundParameters.ContainsKey($key)) { $expectation[$key] = $PSBoundParameters[$key] }
+    }
     & (Join-Path $PSScriptRoot 'Test-LiveDeployment.ps1') @expectation -SubscriptionId $SubscriptionId -TenantId $TenantId `
         -ResourceGroupName $resolvedResourceGroupName -AccessToken $AccessToken `
         -RequireAnonymousDenial:$requireDenial -AllowManagedLoginRedirect:$requireDenial

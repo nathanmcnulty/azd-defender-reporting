@@ -73,10 +73,33 @@ You can request both build-only validations in one pass:
 
 ## Live Azure smoke validation
 
-Use separate observations for each hosted route check. The existing subscription,
-tenant, storage, resource group, Container App resource ID and ARM ingress checks
-still apply. Blob HEAD requests establish presence only. The HTTP probe uses the
-verified HTTPS origin, disables cookies and redirects, and never signs in.
+Run each viewer scenario separately. Before sending a viewer bearer, supply both
+approved target values to `Test-LiveDeployment.ps1` or `Deploy.ps1 -RunSmokeTest`.
+This includes external authentication and a hosted self-contained report.
+
+- `-ExpectedHostedOrigin` takes the approved lowercase HTTPS Container App origin.
+  An optional final slash is accepted. Omit credentials, port, path, query and fragment.
+- `-ExpectedContainerAppResourceId` takes the full ARM ID of that same app.
+  Use the subscription, resource group and app recorded in the private approval.
+
+Obtain both values independently of the current deployment outputs and probe.
+Neither the resource name nor the report fingerprint authorizes a bearer destination.
+For example, the following synthetic values illustrate the input format.
+
+```powershell
+$approvedTarget = @{
+    ExpectedHostedOrigin = 'https://ca.fixture.westus.azurecontainerapps.io'
+    ExpectedContainerAppResourceId = '/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg/providers/Microsoft.App/containerApps/ca'
+}
+```
+
+Deploy validates the selected profile and target inputs before provisioning.
+The smoke script uses the verified tenant and subscription to read the selected
+app in the requested resource group. It compares the full ARM ID and ingress
+with the approvals before blob checks, again before the root GET, and before
+each subsequent GET. A mismatch stops the next request. The reads and requests
+are separate operations. Blob HEAD requests establish presence only. The HTTP
+probe disables cookies and redirects and never signs in.
 
 | Case | Inputs to `Test-LiveDeployment.ps1` | Expected root response |
 | --- | --- | --- |
@@ -88,9 +111,9 @@ verified HTTPS origin, disables cookies and redirects, and never signs in.
 `-AccessToken` remains a caller trust boundary. The scenario identifies a separately
 approved test input. The wrapper cannot establish token claims, group membership,
 or why the service refused a request. Never send a credential for another service.
-Status checks read no bodies and prove nothing about the assets. Only an allowed
-viewer can record `ReportVerified`. With a bearer, the hosted and dual modes
-default to the allowed case. `Deploy.ps1` accepts the same expected hash for that
+Status checks read no bodies. Only an allowed viewer can record `ReportVerified`.
+With a bearer, hosted and dual modes default to the allowed case. Both entrypoints
+accept `-ViewerScenario` and require `-ExpectedHostedReportSha256` for the allowed
 case. For wrapper-managed hosted auth, the deployment preflight rejects a bearer
 combined with `-RunSmokeTest -RequireManagedHostedAuth` before provisioning or
 publication. Run the managed anonymous smoke without a bearer and verify the
@@ -103,6 +126,28 @@ and managed auth choice before publication and before smoke. A conflicting
 selection or failed azd read stops the next stage. A previous non-hosted output
 cannot turn managed anonymous enforcement on a new hosted route into a
 reachability check.
+
+### Optional protection sweep
+
+For hosted and dual reports, add `-SweepHostedProtection` to either entrypoint.
+Use an anonymous check or a separate `-ViewerScenario DeniedViewer` check with
+its approved bearer and target. The default status check samples only the root.
+The sweep checks the root and all six fixed required assets. It stops at the
+first failure, including a public asset behind a protected root.
+
+- Anonymous requests require 401 or 403 on each route, even without
+  `-RequireAnonymousDenial`. The existing `-AllowManagedLoginRedirect` option
+  also accepts a redirect to the same origin's exact `/.auth/login/aad` path.
+  Deploy enables that exception for managed anonymous enforcement only.
+- A denied viewer requires 403 on every route. A redirect or 401 fails.
+  Wrong-audience checks remain root-only. Allowed viewers already verify all
+  seven responses against the approved report. Neither supports the switch.
+
+`HostedObservation.RouteChecks` records the fixed route, status and reason
+for each successful check. `ProtectionSweepPassed` requires all seven. Root
+flags retain their root meaning. Failure observations identify the failing
+asset and status when available. No sweep verifies report contents or proves
+coverage of optional assets, other routes or future requests.
 
 ### Expected hosted report
 
@@ -117,8 +162,10 @@ $expected = .\scripts\Get-HostedReportFingerprint.ps1 -Directory $approvedOutput
 ```
 
 Supply `$expected.ReportSha256` through `-ExpectedHostedReportSha256`. Keep the
-expected value tied to the approved run. A matching output cannot distinguish
-two executions with identical bytes. The sidecar stays local. Its normalized
+expected value tied to the approved run. The fingerprint identifies output
+bytes. Two executions with identical bytes produce the same value. Establish
+freshness separately by linking the approved native execution to the published
+generation and storage version. The sidecar stays local. Its normalized
 payload SHA-256, dashboard SHA-256, parity flag and counts must agree with the
 decoded rows and lookups and the summary. The fingerprint binds the upstream
 commit, compute lane, origin, root HTML bytes, and paths and exact bytes of all

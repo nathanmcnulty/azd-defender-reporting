@@ -8,6 +8,10 @@ BeforeAll {
     foreach($directory in @('scripts','contracts','vendor')) { Copy-Item (Join-Path $sourceRoot $directory) -Destination $root -Recurse }
     $script:subscription = '11111111-1111-4111-8111-111111111111'
     $script:tenant = '22222222-2222-4222-8222-222222222222'
+    $script:approvedTarget = @{
+        ExpectedHostedOrigin = 'https://ca.fixture.westus.azurecontainerapps.io'
+        ExpectedContainerAppResourceId = "/subscriptions/$subscription/resourceGroups/rg/providers/Microsoft.App/containerApps/ca"
+    }
     $script:target = @{ SubscriptionId = $subscription; TenantId = $tenant }
     $script:saved = @{}
     foreach ($name in @('ASTRA_AZD_FIXTURE','DEPLOYER_PRINCIPAL_ID','HOSTED_AUTH_ALLOW_TENANT_WIDE','HOSTED_AUTH_SECURITY_GROUP','HOSTED_AUTH_APP_DISPLAY_NAME','SKIP_HOSTED_AUTH_SETUP','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOURCE_GROUP','COMPUTE_KIND','WEB_KIND','DASHBOARD_PACKAGE_MODE','computeKindResolved','webKindResolved','dashboardPackageModeResolved','CI','DEFENDER_REPORTING_PATH','DEFENDER_REPORTING_REPO','DEFENDER_REPORTING_REF')) {
@@ -213,6 +217,15 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
         }
         if ($Method -eq 'Head') {
             $global:pub.BlobReads++
+            if ($global:pub.BlobReads -eq 7) {
+                switch ($global:pub['ChangeBeforeRoot']) {
+                    'origin' { $global:pub.Fqdn='ca.changed.westus.azurecontainerapps.io' }
+                    'ID' {
+                        $global:pub.ResourceMismatch=$true
+                        $global:pub.ResourceMismatchType='Microsoft.App/containerApps'
+                    }
+                }
+            }
             if (-not $global:pub.AllowBlobRead -or $Uri -notlike 'https://reportstore.blob.core.windows.net/dashboards/*' -or
                 $Headers.Authorization -ne 'Bearer fixture-not-a-credential' -or $MaximumRedirection -ne 0) {
                 throw 'Unexpected smoke data dispatch.'
@@ -1171,7 +1184,7 @@ Set-Content "$env:ASTRA_AZD_FIXTURE/values" 'AZURE_SUBSCRIPTION_ID=99999999-9999
         }
         $expected = if ($Fault.EndsWith('ID')) { '*resource binding*' } else { '*endpoint*' }
         $names = if ($Selection -eq 'explicit') { @{StorageAccountName='reportstore'; ContainerAppName='ca'} } else { @{} }
-        { & "$root/scripts/Test-LiveDeployment.ps1" @target @names -ResourceGroupName rg -AccessToken 'inert-caller-marker' -MaxAttempts 1 | Out-Null } |
+        { & "$root/scripts/Test-LiveDeployment.ps1" @target @names -ResourceGroupName rg -AccessToken 'inert-caller-marker' @approvedTarget -ExpectedHostedReportSha256 ('a'*64) -MaxAttempts 1 | Out-Null } |
             Should -Throw $expected
         $global:pub.BlobReads | Should -Be 0
         $global:pub.Writes.Count | Should -Be 0
@@ -1539,7 +1552,14 @@ $handler.UseCookies | Should -BeFalse
 $deadline.Token.CanBeCanceled | Should -BeTrue
 [string]$request.Headers.Authorization | Should -BeExactly $probe.Header
 if ($probe.Timeout) { $deadline.Cancel(); throw 'synthetic-device' }
-$status = if ($path) { $probe.AssetStatus } else { $probe.Status }
+$status = if ($probe.Overrides.ContainsKey($route)) { $probe.Overrides[$route] }
+    elseif ($path) { $probe.AssetStatus } else { $probe.Status }
+if ($probe.ChangeAfter -eq $probe.Calls.Count) {
+    if ($probe.ChangeId) {
+        $global:pub.ResourceMismatch = $true
+        $global:pub.ResourceMismatchType = 'Microsoft.App/containerApps'
+    } else { $global:pub.Fqdn = 'ca.changed.westus.azurecontainerapps.io' }
+}
 $response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]$status)
 $response.Content = [Net.Http.ByteArrayContent]::new($probe.Files[$route])
 if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
@@ -1557,6 +1577,9 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                 Header = 'Bearer synthetic-marker'
                 Status = 200
                 AssetStatus = 200
+                Overrides = @{}
+                ChangeAfter = -1
+                ChangeId = $false
                 Timeout = $false
                 Location = $null
             }
@@ -1700,6 +1723,77 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                     @(Get-Content "$azdFixture/calls" | Where-Object { $_ -eq 'provision' }).Count | Should -Be 1
                 } finally { Set-Content $publisher $original -NoNewline }
             }
+            It 'checks all seven <Kind> <Scenario> routes through Deploy' -ForEach @(
+                foreach ($kind in 'functionapp','automation') {
+                    foreach ($scenario in 'Anonymous','DeniedViewer') { @{Kind=$kind;Scenario=$scenario} }
+                }
+            ) {
+                Set-Alias azd $nativeAzd
+                $env:COMPUTE_KIND=$Kind
+                $env:DASHBOARD_PACKAGE_MODE=if ($Kind -eq 'automation') { 'dual' } else { 'hosted' }
+                $probe=$global:pub.Probe
+                $probe.Status=403
+                $probe.AssetStatus=403
+                $flags=@{SweepHostedProtection=$true}
+                if ($Scenario -eq 'Anonymous') {
+                    $flags.RequireManagedHostedAuth=$true
+                    $probe.Header=''
+                    $probe.Location='/.auth/login/aad?private=synthetic-marker'
+                    $probe.Overrides["/$assets/data/payload.json.gz"]=302
+                } else {
+                    $flags+=$approvedTarget
+                    $flags.ExpectedHostedOrigin+='/'
+                    $flags.AccessToken='synthetic-marker'
+                    $flags.ViewerScenario='DeniedViewer'
+                }
+                $result=& "$root/scripts/Deploy.ps1" @target @flags -ResourceGroupName rg -RunSmokeTest -SkipProvision -SkipPublish
+                $obs=$result.HostedObservation
+                $obs.ProtectionSweepPassed | Should -BeTrue
+                $obs.ReportVerified | Should -BeFalse
+                $obs.Scenario | Should -BeExactly $Scenario
+                $obs.RouteChecks.Count | Should -Be 7
+                $probe.Calls.Count | Should -Be 7
+                foreach ($route in $example.Keys) {
+                    $probe.Calls | Should -Contain "$origin$route"
+                    $obs.RouteChecks.Route | Should -Contain $route
+                }
+                $obs.RouteChecks[-1].Reason | Should -BeExactly $(if ($Scenario -eq 'Anonymous') { 'ManagedLoginRedirect' } else { 'Forbidden' })
+                $result.AnonymousLoginRedirect | Should -BeFalse
+                $result.AnonymousAccessDenied | Should -Be ($Scenario -eq 'Anonymous')
+                ($obs | ConvertTo-Json -Depth 5) | Should -Not -Match 'synthetic-|https://|private|subscriptions'
+                $global:pub.PublishCalls | Should -Be 0
+                $global:pub.Writes.Count | Should -Be 0
+            }
+
+            It 'stops <Fault> before deployment or smoke' -ForEach @(
+                @{Fault='missing ID'}, @{Fault='missing origin'}, @{Fault='wrong group'}, @{Fault='wrong subscription'},
+                @{Fault='sweep allowed'}, @{Fault='sweep wrong audience'}, @{Fault='sweep self-contained'},
+                @{Fault='sweep non-hosted'}, @{Fault='denied with report hash'}
+            ) {
+                Set-Alias azd $nativeAzd
+                $flags=$approvedTarget.Clone()
+                $flags.AccessToken='synthetic-marker'
+                $flags.ViewerScenario='DeniedViewer'
+                switch ($Fault) {
+                    'missing ID' { $flags.Remove('ExpectedContainerAppResourceId') }
+                    'missing origin' { $flags.Remove('ExpectedHostedOrigin') }
+                    'wrong group' { $flags.ExpectedContainerAppResourceId=$flags.ExpectedContainerAppResourceId.Replace('/rg/','/other/') }
+                    'wrong subscription' { $flags.ExpectedContainerAppResourceId=$flags.ExpectedContainerAppResourceId.Replace($subscription,$tenant) }
+                    'sweep allowed' { $flags.SweepHostedProtection=$true; $flags.ViewerScenario='AllowedViewer' }
+                    'sweep wrong audience' { $flags.SweepHostedProtection=$true; $flags.ViewerScenario='WrongAudience' }
+                    'sweep self-contained' { $flags=@{SweepHostedProtection=$true}; $env:DASHBOARD_PACKAGE_MODE='selfcontained' }
+                    'sweep non-hosted' { $flags=@{SweepHostedProtection=$true}; $env:WEB_KIND='none' }
+                    'denied with report hash' { $flags.ExpectedHostedReportSha256=$expected.functionapp.ReportSha256 }
+                }
+                $message=if ($Fault -like 'sweep*') { '*protection sweep*' } elseif ($Fault -eq 'denied with report hash') { '*Only an allowed viewer*' } else { '*approved*' }
+                { & "$root/scripts/Deploy.ps1" @target @flags -ResourceGroupName rg -RunSmokeTest } | Should -Throw $message
+                @(Get-Content "$azdFixture/calls" | Where-Object { $_ -eq 'provision' }).Count | Should -Be 0
+                $global:pub.PublishCalls | Should -Be 0
+                $global:pub.ValidationCalls | Should -Be 0
+                $global:pub.Probe.Calls.Count | Should -Be 0
+                $global:pub.Writes.Count | Should -Be 0
+            }
+
             It 'rejects managed denial plus bearer before any action for <Kind> <Mode> skipProvision=<Skip>' -ForEach @(
                 @{ Kind='functionapp'; Mode='auto'; Skip=$false; Auth='false' }
                 @{ Kind='automation'; Mode='auto'; Skip=$false; Auth=$null }
@@ -1742,6 +1836,7 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                 $probe = $global:pub.Probe
                 $viewer = $Case -in 'viewer','external viewer','incompatible'
                 if ($viewer) {
+                    $flags += $approvedTarget
                     $flags.AccessToken = 'synthetic-marker'
                     $flags.ExpectedHostedReportSha256 = $expected[$Kind].ReportSha256
                 } else {
@@ -1856,6 +1951,7 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                 $env:SKIP_HOSTED_AUTH_SETUP = [string]$External
                 $flags = @{ RequireManagedHostedAuth=$Managed }
                 if ($Viewer) {
+                    $flags += $approvedTarget
                     $flags.AccessToken = 'synthetic-marker'
                     $flags.ExpectedHostedReportSha256 = $expected.functionapp.ReportSha256
                 } else {
@@ -1870,6 +1966,163 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                 $result.AnonymousAccessDenied | Should -Be (-not $Viewer)
                 $result.HostedObservation.Reason | Should -BeExactly $(if ($Viewer) { 'ReportMatched' } else { 'AnonymousDenied' })
             }
+        }
+
+        It 'sends nothing for <ViewerKind> with <Fault> even when discovery is stable' -ForEach @(
+            foreach ($viewerKind in 'AllowedViewer','DeniedViewer','WrongAudience','SelfContained') {
+                foreach ($fault in 'missing origin','missing ID','unapproved ingress','different app','different group','different subscription','wrong discovered ID') {
+                    @{ViewerKind=$viewerKind; Fault=$fault}
+                }
+            }
+        ) {
+            $argsForViewer = $approvedTarget.Clone()
+            if ($ViewerKind -eq 'SelfContained') { $env:DASHBOARD_PACKAGE_MODE='selfcontained' }
+            else { $argsForViewer.ViewerScenario=$ViewerKind }
+            if ($ViewerKind -eq 'AllowedViewer') { $argsForViewer.ExpectedHostedReportSha256=$expected.functionapp.ReportSha256 }
+            $id = $argsForViewer.ExpectedContainerAppResourceId
+            $message = '*approved*'
+            switch ($Fault) {
+                'missing origin' { $argsForViewer.Remove('ExpectedHostedOrigin') }
+                'missing ID' { $argsForViewer.Remove('ExpectedContainerAppResourceId') }
+                'unapproved ingress' { $global:pub.Fqdn='ca.other.westus.azurecontainerapps.io' }
+                'different app' {
+                    $argsForViewer.ExpectedHostedOrigin='https://other.fixture.westus.azurecontainerapps.io'
+                    $argsForViewer.ExpectedContainerAppResourceId=$id.Replace('/ca','/other')
+                }
+                'different group' { $argsForViewer.ExpectedContainerAppResourceId=$id.Replace('/rg/','/other/') }
+                'different subscription' { $argsForViewer.ExpectedContainerAppResourceId=$id.Replace($subscription,$tenant) }
+                'wrong discovered ID' {
+                    $global:pub.ResourceMismatch=$true
+                    $global:pub.ResourceMismatchType='Microsoft.App/containerApps'
+                    $message='*resource binding*'
+                }
+            }
+            $options.Remove('ContainerAppName')
+            { & $smoke @target @options @argsForViewer -AccessToken synthetic-marker } | Should -Throw $message
+            $global:pub.Probe.Calls.Count | Should -Be 0
+            $global:pub.BlobReads | Should -Be 0
+            $global:pub.Writes.Count | Should -Be 0
+        }
+
+        It 'rejects noncanonical <Part> <Suffix> without a request' -ForEach @(
+            foreach ($suffix in ':443','/extra','?query','#fragment','//','@other.fixture.azurecontainerapps.io',"/../") {
+                @{Part='origin';Suffix=$suffix}
+            }
+            foreach ($suffix in '/','/authConfigs/current','?query','#fragment','/../ca') {
+                @{Part='id';Suffix=$suffix}
+            }
+        ) {
+            $pins=$approvedTarget.Clone()
+            if ($Part -eq 'origin') { $pins.ExpectedHostedOrigin+=$Suffix }
+            else { $pins.ExpectedContainerAppResourceId+=$Suffix }
+            { & $smoke @target @options @pins -AccessToken synthetic-marker -ViewerScenario DeniedViewer } | Should -Throw '*approved*'
+            $global:pub.Probe.Calls.Count | Should -Be 0
+            $global:pub.BlobReads | Should -Be 0
+        }
+
+        It 'stops a changed <Part> after blob reads before the first viewer GET' -ForEach @(
+            @{ Part='origin'; Message='*approved origin*' }
+            @{ Part='ID'; Message='*resource binding*' }
+        ) {
+            $global:pub.ChangeBeforeRoot=$Part
+            { & $smoke @target @options @approvedTarget -AccessToken synthetic-marker -ViewerScenario DeniedViewer -SweepHostedProtection } |
+                Should -Throw $Message
+            $global:pub.BlobReads | Should -Be 7
+            $global:pub.Probe.Calls.Count | Should -Be 0
+            $global:pub.Writes.Count | Should -Be 0
+        }
+
+        It 'rejects a sweep without a smoke stage for PlanOnly=<Preview>' -ForEach @(
+            @{Preview=$true}, @{Preview=$false}
+        ) {
+            { & "$root/scripts/Deploy.ps1" @target -SweepHostedProtection -PlanOnly:$Preview -RunSmokeTest:$Preview } |
+                Should -Throw '*require -RunSmokeTest*'
+            $global:pub.Cli.Count | Should -Be 0
+            $global:pub.Writes.Count | Should -Be 0
+            $global:pub.Probe.Calls.Count | Should -Be 0
+        }
+
+        It 'checks the fresh target before every <Scenario> asset when ChangeId=<ChangeId>' -ForEach @(
+            foreach ($viewerKind in 'AllowedViewer','DeniedViewer','Anonymous') {
+                foreach ($change in $true,$false) { @{Scenario=$viewerKind;ChangeId=$change} }
+            }
+        ) {
+            $probe=$global:pub.Probe
+            $probe.ChangeAfter=6
+            $probe.ChangeId=$ChangeId
+            if ($Scenario -eq 'Anonymous') { $probe.Header='' }
+            else {
+                $options += $approvedTarget
+                $options.AccessToken='synthetic-marker'
+                $options.ViewerScenario=$Scenario
+            }
+            if ($Scenario -eq 'AllowedViewer') { $options.ExpectedHostedReportSha256=$expected.functionapp.ReportSha256 }
+            else { $probe.Status=403; $probe.AssetStatus=403; $options.SweepHostedProtection=$true }
+            $failure = { & $smoke @target @options } | Should -Throw '*TargetChanged*' -PassThru
+            $probe.Calls.Count | Should -Be 6
+            $failure.Exception.Data['HostedObservation'].ReportVerified | Should -BeFalse
+            ($failure.Exception.Data['HostedObservation'] | ConvertTo-Json -Depth 5) | Should -Not -Match 'synthetic-|https://|subscriptions'
+        }
+
+        It 'fails the <Scenario> sweep when only <File> is public behind a denied root' -ForEach @(
+            foreach ($viewerKind in 'Anonymous','DeniedViewer') {
+                foreach ($file in 'runtime/dashboard.css','runtime/dashboard.js','runtime/pako.js','vendor/chart.js','data/summary.json','data/payload.json.gz') {
+                    @{Scenario=$viewerKind;File=$file}
+                }
+            }
+        ) {
+            $probe=$global:pub.Probe
+            $probe.Status=403
+            $probe.AssetStatus=403
+            $probe.Overrides["/$assets/$File"]=200
+            if ($Scenario -eq 'Anonymous') { $probe.Header='' }
+            else {
+                $options += $approvedTarget
+                $options.AccessToken='synthetic-marker'
+                $options.ViewerScenario='DeniedViewer'
+            }
+            $failure = { & $smoke @target @options -SweepHostedProtection } | Should -Throw '*UnexpectedStatus*' -PassThru
+            $obs=$failure.Exception.Data['HostedObservation']
+            $obs.HttpStatusCode | Should -Be 403
+            $obs.AssetPath | Should -BeExactly $File
+            $obs.AssetStatusCode | Should -Be 200
+            $obs.ProtectionSweepPassed | Should -BeFalse
+            $obs.ReportVerified | Should -BeFalse
+            $probe.Calls[-1] | Should -BeExactly "$origin/$assets/$File"
+            $probe.Calls.Count | Should -Be ($obs.RouteChecks.Count+1)
+            $global:pub.Writes.Count | Should -Be 0
+        }
+
+        It 'requires strict status on each sweep route for <Case>' -ForEach @(
+            @{Case='public root'; RootStatus=200; Asset=403}
+            @{Case='denied viewer unauthorized'; RootStatus=403; Asset=401}
+            @{Case='denied viewer redirect'; RootStatus=403; Asset=302}
+            @{Case='off-origin redirect'; RootStatus=401; Asset=302}
+            @{Case='wrong path'; RootStatus=403; Asset=302}
+            @{Case='redirect not enabled'; RootStatus=403; Asset=302}
+        ) {
+            $probe=$global:pub.Probe
+            $probe.Status=$RootStatus
+            $probe.AssetStatus=$Asset
+            $probe.Location='/.auth/login/aad'
+            if ($Case -like 'denied viewer*') {
+                $options += $approvedTarget
+                $options.AccessToken='synthetic-marker'
+                $options.ViewerScenario='DeniedViewer'
+            } else { $probe.Header='' }
+            if ($Case -eq 'off-origin redirect') { $probe.Location='https://other.invalid/.auth/login/aad' }
+            if ($Case -eq 'wrong path') { $probe.Location='/.auth/login/other' }
+            $options.AllowManagedLoginRedirect=($Case -ne 'redirect not enabled')
+            { & $smoke @target @options -SweepHostedProtection } | Should -Throw '*UnexpectedStatus*'
+            $probe.Calls.Count | Should -Be $(if ($RootStatus -eq 200) { 1 } else { 2 })
+        }
+
+        It 'retains self-contained hosted reachability with both approvals' {
+            $env:DASHBOARD_PACKAGE_MODE='selfcontained'
+            $result=& $smoke @target @options @approvedTarget -AccessToken synthetic-marker
+            $result.HostedObservation.Reason | Should -BeExactly 'ReachabilityOnly'
+            $result.HostedObservation.ReportVerified | Should -BeFalse
+            $global:pub.Probe.Calls.Count | Should -Be 1
         }
 
         It 'rejects missing approval before deployment' {
@@ -1988,7 +2241,7 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
             foreach ($key in @($files.Keys)) {
                 if ($files[$key] -is [string]) { $files[$key] = [Text.Encoding]::UTF8.GetBytes($files[$key]) }
             }
-            $run = { & $smoke @target @options -AccessToken synthetic-marker -ExpectedHostedReportSha256 $approval }
+            $run = { & $smoke @target @options @approvedTarget -AccessToken synthetic-marker -ExpectedHostedReportSha256 $approval }
             if ($Case -eq 'match') {
                 $result = & $run
                 $observed = $result.HostedObservation
@@ -2043,6 +2296,7 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                 $options.AllowManagedLoginRedirect = $true
                 $success = $Status -in 302,401,403
             } else {
+                $options += $approvedTarget
                 $options.AccessToken = 'synthetic-marker'
                 $options.ViewerScenario = $Scenario
                 $success = ($Scenario -eq 'DeniedViewer' -and $Status -eq 403) -or ($Scenario -eq 'WrongAudience' -and $Status -eq 401)

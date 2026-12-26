@@ -15,7 +15,10 @@ param(
     [int]$DelaySeconds = 15,
     [ValidateSet('AllowedViewer','DeniedViewer','WrongAudience', IgnoreCase = $false)][string]$ViewerScenario,
     [string]$ExpectedHostedReportSha256,
-    [string]$ExpectedSmokeMode
+    [string]$ExpectedSmokeMode,
+    [string]$ExpectedHostedOrigin,
+    [string]$ExpectedContainerAppResourceId,
+    [switch]$SweepHostedProtection
 )
 
 Set-StrictMode -Version Latest
@@ -26,6 +29,7 @@ if ($RequireAnonymousDenial -and -not [string]::IsNullOrWhiteSpace($AccessToken)
 }
 
 . (Join-Path $PSScriptRoot 'Common-AzurePublish.ps1')
+. (Join-Path $PSScriptRoot 'HostedSmokePolicy.ps1')
 
 Initialize-PublishTarget -SubscriptionId $SubscriptionId -TenantId $TenantId
 
@@ -68,6 +72,11 @@ function Get-VerifiedSmokeContainerApp {
     $expectedHost = '\A' + [regex]::Escape($Name) + '(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.azurecontainerapps\.io\z'
     if ($fqdn -isnot [string] -or $fqdn -notmatch $expectedHost -or $fqdn.Length -gt 253) {
         throw 'Container App ingress does not match the approved public-cloud endpoint.'
+    }
+    if ($ExpectedHostedOrigin -and (
+        -not [string]::Equals($ExpectedHostedOrigin.TrimEnd('/'), "https://$fqdn", [StringComparison]::Ordinal) -or
+        -not [string]::Equals($ExpectedContainerAppResourceId, $containerApp.id, [StringComparison]::OrdinalIgnoreCase))) {
+        throw 'The discovered Container App does not match the independently approved origin and resource ID.'
     }
     return [pscustomobject]@{ ResourceId = $containerApp.id; Uri = "https://$fqdn" }
 }
@@ -132,16 +141,10 @@ if ($RequireAnonymousDenial -and -not $mode.RequiresHostedSurface) {
 }
 $signedIn = -not [string]::IsNullOrWhiteSpace($AccessToken)
 $split = $mode.RequiresHostedSurface -and $mode.EffectivePackageMode -in @('hosted','dual')
-if (($ViewerScenario -or $ExpectedHostedReportSha256) -and (-not $signedIn -or -not $split)) {
-    throw 'Viewer evidence requires an explicit bearer and a hosted split-assets report.'
-}
-$scenario = if (-not $signedIn) { 'Anonymous' }
-    elseif (-not $split) { 'SelfContained' }
-    elseif ($ViewerScenario) { $ViewerScenario }
-    else { 'AllowedViewer' }
-if ($scenario -ne 'AllowedViewer' -and $ExpectedHostedReportSha256) {
-    throw 'Only an allowed viewer can verify a report.'
-}
+$scenario = Resolve-HostedSmokeScenario -Mode $mode -HasBearer $signedIn -ViewerScenario $ViewerScenario `
+    -ExpectedHostedReportSha256 $ExpectedHostedReportSha256 -SweepHostedProtection $SweepHostedProtection `
+    -ExpectedHostedOrigin $ExpectedHostedOrigin -ExpectedContainerAppResourceId $ExpectedContainerAppResourceId `
+    -SubscriptionId $script:PublishTarget.SubscriptionId -ResourceGroupName $ResourceGroupName
 $assetContract = Get-HostedAssetsContract
 $resolvedStorageAccountName = Resolve-StorageAccountName -ResourceGroupName $ResourceGroupName -RequestedStorageAccountName $StorageAccountName
 Assert-PublishStorage -StorageAccountName $resolvedStorageAccountName -ResourceGroupName $ResourceGroupName
@@ -153,13 +156,10 @@ if ($mode.RequiresHostedSurface) {
         $ContainerAppName
     }
     $boundApp = Get-VerifiedSmokeContainerApp -Name $resolvedContainerAppName
-    if ($scenario -eq 'AllowedViewer' -and $ExpectedHostedReportSha256 -notmatch '\A[0-9a-f]{64}\z') {
-        throw 'Allowed viewer requires an independently approved hosted report SHA-256.'
-    }
-    if ($scenario -in @('AllowedViewer','SelfContained') -and -not ('AzdValidation.HostedReport' -as [type])) {
+    if (($SweepHostedProtection -or $scenario -in 'AllowedViewer','SelfContained') -and -not ('AzdValidation.HostedReport' -as [type])) {
         Add-Type -Path (Join-Path $PSScriptRoot 'HostedReport.cs')
     }
-    if ($scenario -eq 'AllowedViewer') {
+    if ($scenario -eq 'AllowedViewer' -or $SweepHostedProtection) {
         $required = @($assetContract.assets | Where-Object required | ForEach-Object path)
         if ($assetContract.hostedAssetsDirectory -cne [AzdValidation.HostedReport]::DirectoryName -or
             (Compare-Object $required ([AzdValidation.HostedReport]::Required) -CaseSensitive)) {
@@ -216,14 +216,18 @@ if ($mode.RequiresHostedSurface) {
     $anonymousAccessDenied = $false
     $anonymousLoginRedirect = $false
     try {
-        # Root only for status observations. Never use a response URL to select another request.
+        # Only fixed routes can be requested, regardless of response content or Location.
+        if ($SweepHostedProtection) {
+            $observation.ProtectionSweepPassed = $false
+            $observation.RouteChecks = [Collections.Generic.List[object]]::new()
+        }
         $paths = @('')
-        if ($scenario -eq 'AllowedViewer') {
+        if ($scenario -eq 'AllowedViewer' -or $SweepHostedProtection) {
             $paths += [AzdValidation.HostedReport]::Required
         }
         $files = [Collections.Generic.Dictionary[string,byte[]]]::new()
         foreach ($path in $paths) {
-            $route = if ($path) { "/$($assetContract.hostedAssetsDirectory)/$path" } else { '/' }
+            $route = if ($path) { "/$([AzdValidation.HostedReport]::DirectoryName)/$path" } else { '/' }
             $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "$uri$route")
             $response = $null
             if ($path) {
@@ -232,6 +236,14 @@ if ($mode.RequiresHostedSurface) {
             }
             $observation.Reason = 'RequestFailed'
             try {
+                if ($path) {
+                    # Root was checked after the blob reads. Recheck before each asset, too.
+                    $observation.Reason = 'TargetChanged'
+                    $fresh = Get-VerifiedSmokeContainerApp -Name $resolvedContainerAppName
+                    if ($fresh.Uri -cne $uri) { throw 'Ingress changed.' }
+                    $observation.Reason = 'RequestFailed'
+                }
+                $deadline.Token.ThrowIfCancellationRequested()
                 if ($signedIn) {
                     $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $AccessToken)
                 }
@@ -241,12 +253,14 @@ if ($mode.RequiresHostedSurface) {
                 else { $observation.HttpStatusCode = $statusCode }
                 $observation.Reason = 'UnexpectedStatus'
                 if ($scenario -eq 'Anonymous') {
-                    if ($AllowManagedLoginRedirect) {
-                        $anonymousLoginRedirect = Test-SmokeManagedLoginRedirect $statusCode $uri $response.Headers.Location
+                    $login = $AllowManagedLoginRedirect -and (Test-SmokeManagedLoginRedirect $statusCode $uri $response.Headers.Location)
+                    $denied = Test-SmokeAnonymousResponse $statusCode -RequireDenial:($RequireAnonymousDenial -or $SweepHostedProtection) -ManagedLoginRedirect:$login
+                    if (-not $path) {
+                        $anonymousAccessDenied = $denied
+                        $anonymousLoginRedirect = $login
                     }
-                    $anonymousAccessDenied = Test-SmokeAnonymousResponse $statusCode -RequireDenial:$RequireAnonymousDenial -ManagedLoginRedirect:$anonymousLoginRedirect
-                    $observation.Reason = if ($anonymousAccessDenied) { 'AnonymousDenied' }
-                        elseif ($anonymousLoginRedirect) { 'ManagedLoginRedirect' }
+                    $observation.Reason = if ($denied) { 'AnonymousDenied' }
+                        elseif ($login) { 'ManagedLoginRedirect' }
                         else { 'ReachabilityOnly' }
                 }
                 elseif ($scenario -eq 'DeniedViewer') {
@@ -267,12 +281,25 @@ if ($mode.RequiresHostedSurface) {
                     if ($null -ne $response.Content.Headers.ContentLength -and
                         $files[$path].Length -ne $response.Content.Headers.ContentLength) { throw 'Incomplete body.' }
                 }
+                if ($SweepHostedProtection) {
+                    $observation.RouteChecks.Add([pscustomobject]@{
+                        Route = $route
+                        HttpStatusCode = $statusCode
+                        Reason = $observation.Reason
+                    })
+                }
             } finally {
                 if ($response) { $response.Dispose() }
                 $request.Dispose()
             }
         }
-        if ($scenario -eq 'AllowedViewer') {
+        if ($SweepHostedProtection) {
+            $observation.Remove('AssetPath')
+            $observation.Remove('AssetStatusCode')
+            $observation.ProtectionSweepPassed = $true
+            $observation.Reason = $observation.RouteChecks[0].Reason
+        }
+        elseif ($scenario -eq 'AllowedViewer') {
             $observation.Remove('AssetPath')
             $observation.Remove('AssetStatusCode')
             $observation.Reason = 'InvalidReport'
