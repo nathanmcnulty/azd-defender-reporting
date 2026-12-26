@@ -4,9 +4,9 @@
 
 For a GitHub Actions push event, GITHUB_SHA is the tip commit pushed to the ref. The webhook push payload's after value is also the most recent commit on the ref after the push. Neither value identifies the annotated-tag object SHA.
 
-This workflow verifies the currently observed remote annotated tag, GitHub's signature-verification result, the local tag object and peeled commit, the event commit, checkout HEAD, and default-branch ancestry. It then archives the verified commit SHA directly. Its claim is that the source bundle is for the commit identified by the push event and the currently observed GitHub-verified tag. It does not bind the annotated-tag object SHA to the original event.
+This workflow verifies the currently observed remote annotated tag, the local tag object and peeled commit, the event commit, checkout HEAD, and default-branch ancestry. It then archives the verified commit SHA directly. Its claim is that the source bundle is for the commit identified by the push event and the currently observed protected tag. It does not bind the annotated-tag object SHA to the original event.
 
-If someone replaces the annotated tag with a different signed annotation pointing to the same commit before the workflow reads the remote and local refs, the commit-only event values cannot distinguish that replacement from the object that caused the event. The bundle remains bound to the same source commit; the workflow cannot claim to attest the exact tag-object identity from the event.
+If someone replaces the annotated tag with a different annotation pointing to the same commit before the workflow reads the remote and local refs, the commit-only event values cannot distinguish that replacement from the object that caused the event. The bundle remains bound to the same source commit; the workflow cannot claim to attest the exact tag-object identity from the event.
 
 ## Required v* tag protection
 
