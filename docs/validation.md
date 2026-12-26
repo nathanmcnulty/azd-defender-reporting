@@ -73,16 +73,114 @@ You can request both build-only validations in one pass:
 
 ## Live Azure smoke validation
 
-After provisioning and publication, run:
+Run each viewer scenario separately. Before sending a viewer bearer, supply both
+approved target values to `Test-LiveDeployment.ps1` or `Deploy.ps1 -RunSmokeTest`.
+This includes external authentication and a hosted self-contained report.
+
+- `-ExpectedHostedOrigin` takes the approved lowercase HTTPS Container App origin.
+  An optional final slash is accepted. Omit credentials, port, path, query and fragment.
+- `-ExpectedContainerAppResourceId` takes the full ARM ID of that same app.
+  Use the subscription, resource group and app recorded in the private approval.
+
+Obtain both values independently of the current deployment outputs and probe.
+Neither the resource name nor the report fingerprint authorizes a bearer destination.
+For example, the following synthetic values illustrate the input format.
 
 ```powershell
-.\scripts\Test-LiveDeployment.ps1 -ResourceGroupName <rg>
-.\scripts\Test-LiveDeployment.ps1 -ResourceGroupName <rg> -AccessToken <token>
+$approvedTarget = @{
+    ExpectedHostedOrigin = 'https://ca.fixture.westus.azurecontainerapps.io'
+    ExpectedContainerAppResourceId = '/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg/providers/Microsoft.App/containerApps/ca'
+}
 ```
 
-`-AccessToken` is an explicit caller trust boundary. The caller must supply a bearer intended for the target application's tenant and audience. The wrapper verifies the selected subscription, resource group, Container App resource ID, and ARM-reported public Azure ingress before sending the bearer. It sends the bearer only to that HTTPS endpoint, disables redirects, and does not validate token claims.
+Deploy validates the selected profile and target inputs before provisioning.
+The smoke script uses the verified tenant and subscription to read the selected
+app in the requested resource group. It compares the full ARM ID and ingress
+with the approvals before blob checks, again before the root GET, and before
+each subsequent GET. A mismatch stops the next request. The reads and requests
+are separate operations. Blob HEAD requests establish presence only. The HTTP
+probe disables cookies and redirects and never signs in.
 
-The smoke test verifies a nonempty dashboard blob, every required hosted asset, Container App reachability, and expected unauthenticated challenge behavior. With a bearer token it additionally requires HTTP 200 and rejects the placeholder page.
+| Case | Inputs to `Test-LiveDeployment.ps1` | Expected root response |
+| --- | --- | --- |
+| Anonymous | No bearer, `-RequireAnonymousDenial` | 401 or 403. The managed workflow can also record a verified login redirect separately. |
+| Allowed viewer | Caller bearer, `-ViewerScenario AllowedViewer`, `-ExpectedHostedReportSha256` | 200 plus exact hosted report verification |
+| Denied viewer | Caller bearer, `-ViewerScenario DeniedViewer` | 403 only |
+| Wrong audience | Caller bearer, `-ViewerScenario WrongAudience` | 401 only |
+
+`-AccessToken` remains a caller trust boundary. The scenario identifies a separately
+approved test input. The wrapper cannot establish token claims, group membership,
+or why the service refused a request. Never send a credential for another service.
+Status checks read no bodies. Only an allowed viewer can record `ReportVerified`.
+With a bearer, hosted and dual modes default to the allowed case. Both entrypoints
+accept `-ViewerScenario` and require `-ExpectedHostedReportSha256` for the allowed
+case. For wrapper-managed hosted auth, the deployment preflight rejects a bearer
+combined with `-RunSmokeTest -RequireManagedHostedAuth` before provisioning or
+publication. Run the managed anonymous smoke without a bearer and verify the
+viewer separately. Existing externally managed auth choices remain in effect.
+
+Preflight uses the raw compute, web and package inputs for a new provision.
+With `-SkipProvision`, current resolved outputs take precedence. Deploy checks
+the selected inputs again before provisioning and refreshes the effective mode
+and managed auth choice before publication and before smoke. A conflicting
+selection or failed azd read stops the next stage. A previous non-hosted output
+cannot turn managed anonymous enforcement on a new hosted route into a
+reachability check.
+
+### Optional protection sweep
+
+For hosted and dual reports, add `-SweepHostedProtection` to either entrypoint.
+Use an anonymous check or a separate `-ViewerScenario DeniedViewer` check with
+its approved bearer and target. The default status check samples only the root.
+The sweep checks the root and all six fixed required assets. It stops at the
+first failure, including a public asset behind a protected root.
+
+- Anonymous requests require 401 or 403 on each route, even without
+  `-RequireAnonymousDenial`. The existing `-AllowManagedLoginRedirect` option
+  also accepts a redirect to the same origin's exact `/.auth/login/aad` path.
+  Deploy enables that exception for managed anonymous enforcement only.
+- A denied viewer requires 403 on every route. A redirect or 401 fails.
+  Wrong-audience checks remain root-only. Allowed viewers already verify all
+  seven responses against the approved report. Neither supports the switch.
+
+`HostedObservation.RouteChecks` records the fixed route, status and reason
+for each successful check. `ProtectionSweepPassed` requires all seven. Root
+flags retain their root meaning. Failure observations identify the failing
+asset and status when available. No sweep verifies report contents or proves
+coverage of optional assets, other routes or future requests.
+
+### Expected hosted report
+
+For offline synthetic validation, obtain the expected fingerprint from the
+approved generator output, independently of the HTTP response. Use the exact
+compute lane and ingress root. The directory must contain the hosted HTML,
+its assets and its private `.html.validation.json` sidecar from the locked generator.
+
+```powershell
+$expected = .\scripts\Get-HostedReportFingerprint.ps1 -Directory $approvedOutput `
+    -ComputeKind functionapp -Origin https://ca.fixture.westus.azurecontainerapps.io
+```
+
+Supply `$expected.ReportSha256` through `-ExpectedHostedReportSha256`. Keep the
+expected value tied to the approved run. The fingerprint identifies output
+bytes. Two executions with identical bytes produce the same value. Establish
+freshness separately by linking the approved native execution to the published
+generation and storage version. The sidecar stays local. Its normalized
+payload SHA-256, dashboard SHA-256, parity flag and counts must agree with the
+decoded rows and lookups and the summary. The fingerprint binds the upstream
+commit, compute lane, origin, root HTML bytes, and paths and exact bytes of all
+six required assets. The two optional PDF assets are outside this check.
+
+The allowed probe reads at most seven fixed routes within a shared 30-second
+HTTP deadline. Limits are 1 MiB of HTML, 2 MiB of summary JSON, 4 MiB per runtime
+or vendor asset, 8 MiB of compressed payload and 32 MiB after decompression.
+JSON depth is capped at 32. Unknown layouts, duplicate JSON properties, empty
+reports, oversized responses and mixed generations fail verification.
+
+Keep the full smoke result private. Use only `HostedObservation` for a reduced
+summary or `$_.Exception.Data['HostedObservation']` for HTTP failures. It omits
+identities, origin, redirects, credentials and bodies. The observations do not
+complete the native workload, audience policy or lifecycle evidence for #25 or #27.
 
 `.github\workflows\live-smoke.yml` provides scheduled and manual OIDC-backed coverage. It is opt-in: set repository variable `AZURE_SMOKE_ENABLED=true`, configure `AZURE_LOCATION` and `AZURE_SMOKE_RESOURCE_GROUP`, and provide federated-identity secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID`. Use a dedicated disposable environment and least-privilege identity.
 
@@ -272,6 +370,62 @@ non-default valid targets, Function/Automation orchestration, hosted auth and of
 paths. Tests do not authenticate or perform live writes. Passing source tests or CI
 is not publisher/Azure qualification; issue #20 and REPORT-002 retain the approved
 native deployment, workload, delivery and cleanup gates.
+
+### Managed hosted authentication
+
+Before publishing, confirm the viewer policy with the owner. Set
+`HOSTED_AUTH_SECURITY_GROUP` to the approved security group object ID or a
+unique name. For approved tenant-wide access only, leave the group unset and
+set `HOSTED_AUTH_ALLOW_TENANT_WIDE=true`. Missing and conflicting selections
+stop publication. The publisher never disables an assignment requirement.
+Keep target and viewer identifiers private.
+
+The manual and scheduled live-smoke runs use the same selection. Set the
+private `HOSTED_AUTH_SECURITY_GROUP` Actions secret to the approved group
+(prefer its object ID), or set the `HOSTED_AUTH_ALLOW_TENANT_WIDE` Actions
+variable to `true` with explicit approval and leave the group unset. Both
+steps receive the selection through their environment. The first checks it
+before Azure login. Neither selection is written into the workflow or azd
+defaults. The viewer group is resolved against Entra only during publication.
+
+`Deploy.ps1` checks the raw hosted selection before provisioning, even when
+smoke or publication is skipped. It rechecks the effective selection before
+publication. Direct azd preprovision and predeploy hooks validate before
+persisting defaults. Existing-surface smoke alone, external auth and
+non-hosted deployments do not require a managed audience.
+
+The managed publisher checks the target and selection before template or
+Graph writes. Reusing an app requires the exact callback, single-tenant sign-in
+and agreement with any existing hosted client ID. Existing restricted
+inventories must be readable before modifying the registration. A newly
+created enterprise app gets its first inventory check once its ID exists,
+before consent or assignment changes. Before each dependent Graph or auth
+configuration write, the publisher checks ingress and compares all current
+auth configuration properties with the initial snapshot, including the
+distinction between a missing and a disabled configuration. Key order and
+unrelated resource metadata do not affect the comparison. A changed policy
+stops the next write even if the client and enabled flag are unchanged.
+The read and write are separate operations. A concurrent change after the
+final read can still race the write.
+
+The [Container Apps 2024-03-01 schema](https://learn.microsoft.com/en-us/azure/templates/microsoft.app/2024-03-01/containerapps/authconfigs#globalvalidation)
+uses `unauthenticatedClientAction`. It does not define `requireAuthentication`.
+Managed publication enables the platform and Entra provider, sets
+`RedirectToLoginPage`, names the Entra provider and excludes no paths.
+Microsoft describes a [login redirect as authentication enforcement](https://learn.microsoft.com/en-us/azure/container-apps/authentication#authorization-behavior).
+
+After the PUT the publisher reads the same app and `authConfigs/current`.
+It verifies that policy, the exact tenant issuer and sole client audience,
+the dedicated registration and callback, and the enterprise app assignment
+requirement. Additional Entra validation restrictions stop verification.
+Restricted mode requires exactly one default-role grant to the selected group
+across all pages. Unexpected grants or callbacks are never removed.
+
+Incomplete or inconsistent reads stop publication. Changes may already have
+been applied. Inspect the approved target privately before any retry. Planning
+and skipped setup provide no managed verification. Offline checks cannot
+establish live persistence, anonymous route protection, viewer membership or
+workload provenance. Each requires separate authorization and evidence.
 
 For the hosted Easy Auth cells, use `Test-LiveDeployment.ps1 -RequireAnonymousDenial`
 with the exact target selectors and no bearer. This requires HTTP 401 or 403,

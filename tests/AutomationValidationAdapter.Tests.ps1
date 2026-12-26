@@ -286,6 +286,36 @@ Describe 'Exact remote synthetic preflight and request policy' {
     }
 }
 Describe 'Real child-process supervision without Azure' {
+    BeforeAll {
+        function Get-DescendantStart {
+            param([Diagnostics.Process]$Process)
+            if ($IsLinux) {
+                # .NET wall-clock estimates vary between processes. Use field 22 after skipping pid and (comm).
+                $stat = [IO.File]::ReadAllText("/proc/$($Process.Id)/stat")
+                return [long]$stat.Substring($stat.LastIndexOf(')') + 2).Split(' ')[19]
+            }
+            return $Process.get_StartTime().ToUniversalTime().Ticks
+        }
+        function Assert-DescendantExited([string]$Marker) {
+            if ($Marker -cnotmatch '\A([1-9][0-9]*) ([1-9][0-9]*)\z') { throw 'Invalid descendant marker' }
+            $descendantId = [int]$Matches[1]
+            $started = [long]$Matches[2]
+            try { $descendant = [Diagnostics.Process]::GetProcessById($descendantId) }
+            catch [ArgumentException] { return } # Already gone.
+            try {
+                if ($descendant.HasExited) { return }
+                # The process can exit between lookup and reading its start time.
+                try { $actual = Get-DescendantStart $descendant }
+                catch [InvalidOperationException], [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+                    if ($descendant.HasExited) { return }
+                    throw
+                }
+                if ($actual -ne $started) { throw 'Descendant identity changed' }
+                # Kill(true) targets the tree, but the supervisor waits for the direct worker only.
+                if (-not $descendant.WaitForExit(250)) { throw "Descendant $descendantId survived worker timeout" }
+            } finally { $descendant.Dispose() }
+        }
+    }
     BeforeEach {$script:worker=Join-Path $TestDrive ([guid]::NewGuid().ToString('N')+'.ps1')}
     It 'accepts a single bounded strict JSON response' {
         Set-Content -LiteralPath $script:worker -Value '[Console]::Out.Write(''{"ok":true,"result":true}'')'
@@ -361,16 +391,31 @@ $start.UseShellExecute=$false
 $start.CreateNoWindow=$true
 $start.ArgumentList.Add('-NoProfile');$start.ArgumentList.Add('-NonInteractive');$start.ArgumentList.Add('-Command');$start.ArgumentList.Add('Start-Sleep -Seconds 30')
 $child=[Diagnostics.Process]::Start($start)
-[IO.File]::WriteAllText('__PID_PATH__',[string]$child.Id)
+[IO.File]::WriteAllText('__PID_PATH__',"$($child.Id) $(Get-DescendantStart $child)")
 Start-Sleep -Seconds 30
 '@
-        Set-Content -LiteralPath $script:worker -Value ($childSource.Replace('__PID_PATH__',$pidLiteral))
+        Set-Content -LiteralPath $script:worker -Value @(
+            "function Get-DescendantStart { ${function:Get-DescendantStart} }"
+            $childSource.Replace('__PID_PATH__',$pidLiteral)
+        )
         {Invoke-BoundedValidationChild -ScriptPath $script:worker -Message @{action='offline-test'} -TimeoutSeconds 3} | Should -Throw '*worker failed*'
         Test-Path -LiteralPath $pidPath | Should -BeTrue
-        $descendantId=[int](Get-Content -LiteralPath $pidPath -Raw)
-        $running=$false
-        try{$descendant=[Diagnostics.Process]::GetProcessById($descendantId);$running=-not $descendant.HasExited;$descendant.Dispose()}catch{}
-        $running | Should -BeFalse
+        Assert-DescendantExited (Get-Content -LiteralPath $pidPath -Raw)
+    }
+    It 'rejects a persistent survivor and a mismatched descendant marker' {
+        $pwsh = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+        $child = Start-Process $pwsh -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"' -NoNewWindow -PassThru
+        try {
+            $started = Get-DescendantStart $child
+            { Assert-DescendantExited "$($child.Id)" } | Should -Throw '*Invalid descendant marker*'
+            { Assert-DescendantExited "$($child.Id) $($started + 1)" } | Should -Throw '*identity changed*'
+            { Assert-DescendantExited "$($child.Id) $started" } | Should -Throw '*survived worker timeout*'
+            $child.HasExited | Should -BeFalse
+        } finally {
+            if (-not $child.HasExited) { $child.Kill() }
+            $child.WaitForExit(2000) | Should -BeTrue
+            $child.Dispose()
+        }
     }
     It 'rejects an actual worker out-of-scope request before authentication' {
         New-AdapterFixture

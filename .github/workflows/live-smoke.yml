@@ -23,6 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-powershell
+      - name: Validate managed viewer selection
+        shell: pwsh
+        env:
+          HOSTED_AUTH_SECURITY_GROUP: ${{ secrets.HOSTED_AUTH_SECURITY_GROUP }}
+          HOSTED_AUTH_ALLOW_TENANT_WIDE: ${{ vars.HOSTED_AUTH_ALLOW_TENANT_WIDE }}
+        run: |
+          . ./scripts/HostedAudience.ps1
+          Resolve-ManagedAudience -Selection @{} | Out-Null
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -53,3 +61,6 @@ jobs:
       - name: Deploy and smoke test
         shell: pwsh
         run: .\scripts\Deploy.ps1 -SubscriptionId $env:AZURE_SUBSCRIPTION_ID -TenantId $env:AZURE_TENANT_ID -ResourceGroupName $env:AZURE_RESOURCE_GROUP -RunSmokeTest -RequireManagedHostedAuth
+        env:
+          HOSTED_AUTH_SECURITY_GROUP: ${{ secrets.HOSTED_AUTH_SECURITY_GROUP }}
+          HOSTED_AUTH_ALLOW_TENANT_WIDE: ${{ vars.HOSTED_AUTH_ALLOW_TENANT_WIDE }}
