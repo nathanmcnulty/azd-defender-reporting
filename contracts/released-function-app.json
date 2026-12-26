@@ -2,21 +2,19 @@
   "schemaVersion": 1,
   "sourceCommit": "c4a16ef371be5813825bfd228ebc774200ccd02e",
   "packagePath": "vendor/function-app-package.zip",
-  "packageSha256": "1DE14B6582B5DACD7B0FB58335404A420BECCD84E14EFCBDFA5C7D4912E0B44C",
-  "packageSizeBytes": 20514829,
+  "packageSha256": "face0aa5e7885e627517d9a87be7000333eb014dbdabf2d8dcd3b0a4158077cb",
+  "packageSizeBytes": 10667525,
   "functionAppEntryPointFingerprint": "155e9dd37484b2d2509df9b9536b566e14de632799e7531637af3a96f04f3fc8",
   "sharedHelpersFingerprint": "155e9dd37484b2d2509df9b9536b566e14de632799e7531637af3a96f04f3fc8",
   "stagedAzAccountsModule": {
-    "version": "5.5.0",
+    "version": "5.5.5",
     "bundledVersions": [
-      "5.5.0",
-      "5.3.4"
+      "5.5.5"
     ],
-    "fileCount": 152,
-    "manifestPath": "azure/function-app/Modules/Az.Accounts/5.5.0/Az.Accounts.psd1",
+    "fileCount": 85,
+    "manifestPath": "azure/function-app/Modules/Az.Accounts/5.5.5/Az.Accounts.psd1",
     "manifestPaths": [
-      "azure/function-app/Modules/Az.Accounts/5.5.0/Az.Accounts.psd1",
-      "azure/function-app/Modules/Az.Accounts/5.3.4/Az.Accounts.psd1"
+      "azure/function-app/Modules/Az.Accounts/5.5.5/Az.Accounts.psd1"
     ]
   }
 }

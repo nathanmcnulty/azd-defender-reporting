@@ -63,6 +63,15 @@ throw 'Tests must never execute the runbook.'
             Should -Throw '*build-only pending native schedule qualification*'
     }
 
+    It 'accepts the latest candidate for builds while blocking publication' {
+        $candidate = Get-BuildOnlyAutomationCandidate -Commit '31803d91fe13f2468a3b9a3e3c1532a5bf6a0347'
+        $ast = Parse-TestRunbook $script:candidate
+        $names = @(Assert-AutomationRunbookParameterContract -RunbookAst $ast -UpstreamCommit $candidate.Commit -RunbookSha256 $candidate.RunbookSha256 -BuildOnly)
+        $names | Should -Contain UseCompiledNormalization
+        { Assert-AutomationRunbookParameterContract -RunbookAst $ast -UpstreamCommit $candidate.Commit -RunbookSha256 $candidate.RunbookSha256 } |
+            Should -Throw '*v2026.12.21*build-only pending native schedule qualification*'
+    }
+
     It 'does not admit a different revision with the new shape' {
         $ast = Parse-TestRunbook $script:candidate
         { Assert-AutomationRunbookParameterContract -RunbookAst $ast -UpstreamCommit ('a' * 40) -RunbookSha256 $script:candidateSha -BuildOnly } |

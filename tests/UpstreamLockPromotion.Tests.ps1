@@ -62,4 +62,15 @@ Set-Content (Join-Path $PSScriptRoot 'validated') 'validated'
         Test-Path (Join-Path $fixture '.local/upstream/candidate-source.zip') | Should -BeFalse
         Compare-Object $before (Get-FileHash $protectedFiles) -Property Path, Hash | Should -BeNullOrEmpty
     }
+
+    It 'blocks promotion of the latest build-only release' {
+        $latest = Get-BuildOnlyAutomationCandidate -Commit '31803d91fe13f2468a3b9a3e3c1532a5bf6a0347'
+        $resolverPath = Join-Path $scripts 'Resolve-UpstreamRepo.ps1'
+        $resolverText = Get-Content -LiteralPath $resolverPath -Raw
+        Set-Content -LiteralPath $resolverPath ($resolverText.Replace($candidate.Commit, $latest.Commit))
+        $before = Get-FileHash $protectedFiles
+        { & $updater -CandidateRef $latest.Ref -UpdateLock } |
+            Should -Throw '*v2026.12.21*build-only pending native schedule qualification*'
+        Compare-Object $before (Get-FileHash $protectedFiles) -Property Path, Hash | Should -BeNullOrEmpty
+    }
 }

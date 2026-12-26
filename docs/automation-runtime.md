@@ -1,10 +1,7 @@
 # Automation runtime provenance
 
 `contracts/automation-runtime.json` binds the PowerShell runtime, environment name
-and exact Az.Accounts package version, URL, byte size and SHA-256. Version 5.5.0 is
-also present in the existing SHA-256-locked Function release. Its module files were
-compared with the exact Gallery package before selecting this pin. This does not
-change that release, the upstream source lock or its retained older module version.
+and exact Az.Accounts package version, URL, byte size and SHA-256. The Automation publisher and the rebuilt Function package use Az.Accounts 5.5.5 from PowerShell Gallery. The Function package retains the validated upstream source commit.
 
 The maintained Automation publisher includes this contract and its byte digest in
 the generated runbook manifest and BuildOnly result. BuildOnly remains offline.
@@ -35,7 +32,4 @@ the contract or planning validation.
 
 The publisher parses and hashes a single generated runbook byte snapshot, then
 supplies its resolved upstream commit and digest to the current parameter
-contract assertion. The draft upload uses that same byte snapshot. The reviewed
-`v2026.12.13` commit remains build-only at its exact reviewed digest. A digest
-mismatch is rejected even in build-only mode, and lock/vendor promotion remains
-blocked.
+contract assertion. The draft upload uses that same byte snapshot. Upstream releases `v2026.12.13` and `v2026.12.21` are available through BuildOnly at their exact reviewed digests. The latter adds compiled normalization and enables bounded publication metadata reads by default. Both releases require native schedule qualification before lock promotion or publication.

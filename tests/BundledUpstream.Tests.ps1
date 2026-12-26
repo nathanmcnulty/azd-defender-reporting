@@ -49,7 +49,7 @@ Describe 'Bundled upstream release' {
         & {
             function git { throw 'Git must not be used for the supported release package.' }
             $result = & $script:publisher -BuildOnly
-            $result.PackageSha256 | Should -Be '1DE14B6582B5DACD7B0FB58335404A420BECCD84E14EFCBDFA5C7D4912E0B44C'
+            $result.PackageSha256 | Should -Be 'FACE0AA5E7885E627517D9A87BE7000333EB014DBDABF2D8DCD3B0A4158077CB'
             $result.PackagePath | Should -Be $script:functionPackage
             $result.UpstreamCommit | Should -Be 'c4a16ef371be5813825bfd228ebc774200ccd02e'
         }

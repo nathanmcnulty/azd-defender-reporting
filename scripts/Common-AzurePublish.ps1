@@ -4,6 +4,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Get-BuildOnlyAutomationCandidate {
+    param([string]$Commit = '177c8647e20dd9aec039dcdcf0e973a5926e015c')
+
+    if ($Commit -ceq '31803d91fe13f2468a3b9a3e3c1532a5bf6a0347') {
+        return [PSCustomObject]@{
+            Ref = 'v2026.12.21'
+            Commit = $Commit
+            RunbookSha256 = '287adccd84a639809d1d206123635741694bea7d850cd48ebfd010d69501a8af'
+        }
+    }
+    if ($Commit -cne '177c8647e20dd9aec039dcdcf0e973a5926e015c') { return }
     [PSCustomObject]@{
         Ref = 'v2026.12.13'
         Commit = '177c8647e20dd9aec039dcdcf0e973a5926e015c'
