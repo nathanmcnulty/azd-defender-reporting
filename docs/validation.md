@@ -73,16 +73,56 @@ You can request both build-only validations in one pass:
 
 ## Live Azure smoke validation
 
-After provisioning and publication, run:
+Use separate observations for each hosted route check. The existing subscription,
+tenant, storage, resource group, Container App resource ID and ARM ingress checks
+still apply. Blob HEAD requests establish presence only. The HTTP probe uses the
+verified HTTPS origin, disables cookies and redirects, and never signs in.
+
+| Case | Inputs to `Test-LiveDeployment.ps1` | Expected root response |
+| --- | --- | --- |
+| Anonymous | No bearer, `-RequireAnonymousDenial` | 401 or 403. The managed workflow can also record a verified login redirect separately. |
+| Allowed viewer | Caller bearer, `-ViewerScenario AllowedViewer`, `-ExpectedHostedReportSha256` | 200 plus exact hosted report verification |
+| Denied viewer | Caller bearer, `-ViewerScenario DeniedViewer` | 403 only |
+| Wrong audience | Caller bearer, `-ViewerScenario WrongAudience` | 401 only |
+
+`-AccessToken` remains a caller trust boundary. The scenario identifies a separately
+approved test input. The wrapper cannot establish token claims, group membership,
+or why the service refused a request. Never send a credential for another service.
+Status checks read no bodies and prove nothing about the assets. Only an allowed
+viewer can record `ReportVerified`. With a bearer, the hosted and dual modes
+default to the allowed case. `Deploy.ps1` accepts the same expected hash for that
+case. Managed anonymous enforcement still requires a separate run without a bearer.
+
+### Expected hosted report
+
+For offline synthetic validation, obtain the expected fingerprint from the
+approved generator output, independently of the HTTP response. Use the exact
+compute lane and ingress root. The directory must contain the hosted HTML,
+its assets and its private `.html.validation.json` sidecar from the locked generator.
 
 ```powershell
-.\scripts\Test-LiveDeployment.ps1 -ResourceGroupName <rg>
-.\scripts\Test-LiveDeployment.ps1 -ResourceGroupName <rg> -AccessToken <token>
+$expected = .\scripts\Get-HostedReportFingerprint.ps1 -Directory $approvedOutput `
+    -ComputeKind functionapp -Origin https://ca.fixture.westus.azurecontainerapps.io
 ```
 
-`-AccessToken` is an explicit caller trust boundary. The caller must supply a bearer intended for the target application's tenant and audience. The wrapper verifies the selected subscription, resource group, Container App resource ID, and ARM-reported public Azure ingress before sending the bearer. It sends the bearer only to that HTTPS endpoint, disables redirects, and does not validate token claims.
+Supply `$expected.ReportSha256` through `-ExpectedHostedReportSha256`. Keep the
+expected value tied to the approved run. A matching output cannot distinguish
+two executions with identical bytes. The sidecar stays local. Its normalized
+payload SHA-256, dashboard SHA-256, parity flag and counts must agree with the
+decoded rows and lookups and the summary. The fingerprint binds the upstream
+commit, compute lane, origin, root HTML bytes, and paths and exact bytes of all
+six required assets. The two optional PDF assets are outside this check.
 
-The smoke test verifies a nonempty dashboard blob, every required hosted asset, Container App reachability, and expected unauthenticated challenge behavior. With a bearer token it additionally requires HTTP 200 and rejects the placeholder page.
+The allowed probe reads at most seven fixed routes within a shared 30-second
+HTTP deadline. Limits are 1 MiB of HTML, 2 MiB of summary JSON, 4 MiB per runtime
+or vendor asset, 8 MiB of compressed payload and 32 MiB after decompression.
+JSON depth is capped at 32. Unknown layouts, duplicate JSON properties, empty
+reports, oversized responses and mixed generations fail verification.
+
+Keep the full smoke result private. Use only `HostedObservation` for a reduced
+summary or `$_.Exception.Data['HostedObservation']` for HTTP failures. It omits
+identities, origin, redirects, credentials and bodies. The observations do not
+complete the native workload, audience policy or lifecycle evidence for #25 or #27.
 
 `.github\workflows\live-smoke.yml` provides scheduled and manual OIDC-backed coverage. It is opt-in: set repository variable `AZURE_SMOKE_ENABLED=true`, configure `AZURE_LOCATION` and `AZURE_SMOKE_RESOURCE_GROUP`, and provide federated-identity secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID`. Use a dedicated disposable environment and least-privilege identity.
 

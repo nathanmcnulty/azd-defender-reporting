@@ -12,7 +12,9 @@ param(
     [switch]$RequireAnonymousDenial,
     [switch]$AllowManagedLoginRedirect,
     [int]$MaxAttempts = 12,
-    [int]$DelaySeconds = 15
+    [int]$DelaySeconds = 15,
+    [ValidateSet('AllowedViewer','DeniedViewer','WrongAudience', IgnoreCase = $false)][string]$ViewerScenario,
+    [string]$ExpectedHostedReportSha256
 )
 
 Set-StrictMode -Version Latest
@@ -124,6 +126,18 @@ $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
 if ($RequireAnonymousDenial -and -not $mode.RequiresHostedSurface) {
     throw 'Anonymous denial requires a hosted surface.'
 }
+$signedIn = -not [string]::IsNullOrWhiteSpace($AccessToken)
+$split = $mode.RequiresHostedSurface -and $mode.EffectivePackageMode -in @('hosted','dual')
+if (($ViewerScenario -or $ExpectedHostedReportSha256) -and (-not $signedIn -or -not $split)) {
+    throw 'Viewer evidence requires an explicit bearer and a hosted split-assets report.'
+}
+$scenario = if (-not $signedIn) { 'Anonymous' }
+    elseif (-not $split) { 'SelfContained' }
+    elseif ($ViewerScenario) { $ViewerScenario }
+    else { 'AllowedViewer' }
+if ($scenario -ne 'AllowedViewer' -and $ExpectedHostedReportSha256) {
+    throw 'Only an allowed viewer can verify a report.'
+}
 $assetContract = Get-HostedAssetsContract
 $resolvedStorageAccountName = Resolve-StorageAccountName -ResourceGroupName $ResourceGroupName -RequestedStorageAccountName $StorageAccountName
 Assert-PublishStorage -StorageAccountName $resolvedStorageAccountName -ResourceGroupName $ResourceGroupName
@@ -134,7 +148,20 @@ if ($mode.RequiresHostedSurface) {
     else {
         $ContainerAppName
     }
-    Get-VerifiedSmokeContainerApp -Name $resolvedContainerAppName | Out-Null
+    $boundApp = Get-VerifiedSmokeContainerApp -Name $resolvedContainerAppName
+    if ($scenario -eq 'AllowedViewer' -and $ExpectedHostedReportSha256 -notmatch '\A[0-9a-f]{64}\z') {
+        throw 'Allowed viewer requires an independently approved hosted report SHA-256.'
+    }
+    if ($scenario -in @('AllowedViewer','SelfContained') -and -not ('AzdValidation.HostedReport' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'HostedReport.cs')
+    }
+    if ($scenario -eq 'AllowedViewer') {
+        $required = @($assetContract.assets | Where-Object required | ForEach-Object path)
+        if ($assetContract.hostedAssetsDirectory -cne [AzdValidation.HostedReport]::DirectoryName -or
+            (Compare-Object $required ([AzdValidation.HostedReport]::Required) -CaseSensitive)) {
+            throw 'The required hosted routes differ from the reviewed layout.'
+        }
+    }
 }
 $dashboardBlobName = if ($mode.EffectivePackageMode -in @('hosted', 'dual')) {
     [string]$assetContract.dashboardBlobNames.hosted
@@ -168,61 +195,116 @@ if ($mode.RequiresHostedSurface) {
     # Re-read the bound app and endpoint immediately before sending a caller bearer.
     $app = Get-VerifiedSmokeContainerApp -Name $resolvedContainerAppName
     $uri = $app.Uri
-    $headers = @{}
-    if (-not [string]::IsNullOrWhiteSpace($AccessToken)) {
-        $headers.Authorization = "Bearer $AccessToken"
+    if ($uri -cne $boundApp.Uri) { throw 'Container App ingress changed during smoke validation.' }
+    $observation = [ordered]@{
+        ComputeKind = $mode.ComputeKind
+        Scenario = $scenario
+        HttpStatusCode = $null
+        Reason = 'RequestFailed'
+        ReportVerified = $false
     }
-    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler = [Net.Http.SocketsHttpHandler]::new()
+    $handler.MaxResponseDrainSize = 0
     $handler.AllowAutoRedirect = $false
-    $client = [System.Net.Http.HttpClient]::new($handler)
-    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $uri)
-    $response = $null
-    try {
-        foreach ($header in $headers.GetEnumerator()) {
-            $request.Headers.TryAddWithoutValidation([string]$header.Key, [string]$header.Value) | Out-Null
-        }
-
-        $completion = if ([string]::IsNullOrWhiteSpace($AccessToken)) {
-            [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead
-        } else { [System.Net.Http.HttpCompletionOption]::ResponseContentRead }
-        $response = $client.Send($request, $completion)
-        $statusCode = [int]$response.StatusCode
-        $location = $response.Headers.Location
-        $responseContent = if ($statusCode -eq 200 -and -not [string]::IsNullOrWhiteSpace($AccessToken) -and $null -ne $response.Content) {
-            $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        } else { '' }
-    }
-    finally {
-        if ($null -ne $response) {
-            $response.Dispose()
-        }
-
-        $request.Dispose()
-        $client.Dispose()
-        $handler.Dispose()
-    }
+    $handler.UseCookies = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(30))
     $anonymousAccessDenied = $false
     $anonymousLoginRedirect = $false
-    if ([string]::IsNullOrWhiteSpace($AccessToken)) {
-        if ($AllowManagedLoginRedirect) {
-            $anonymousLoginRedirect = Test-SmokeManagedLoginRedirect $statusCode $uri $location
+    try {
+        # Root only for status observations. Never use a response URL to select another request.
+        $paths = @('')
+        if ($scenario -eq 'AllowedViewer') {
+            $paths += [AzdValidation.HostedReport]::Required
         }
-        $anonymousAccessDenied = Test-SmokeAnonymousResponse $statusCode -RequireDenial:$RequireAnonymousDenial -ManagedLoginRedirect:$anonymousLoginRedirect
+        $files = [Collections.Generic.Dictionary[string,byte[]]]::new()
+        foreach ($path in $paths) {
+            $route = if ($path) { "/$($assetContract.hostedAssetsDirectory)/$path" } else { '/' }
+            $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "$uri$route")
+            $response = $null
+            if ($path) {
+                $observation.AssetPath = $path
+                $observation.AssetStatusCode = $null
+            }
+            $observation.Reason = 'RequestFailed'
+            try {
+                if ($signedIn) {
+                    $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $AccessToken)
+                }
+                $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
+                $statusCode = [int]$response.StatusCode
+                if ($path) { $observation.AssetStatusCode = $statusCode }
+                else { $observation.HttpStatusCode = $statusCode }
+                $observation.Reason = 'UnexpectedStatus'
+                if ($scenario -eq 'Anonymous') {
+                    if ($AllowManagedLoginRedirect) {
+                        $anonymousLoginRedirect = Test-SmokeManagedLoginRedirect $statusCode $uri $response.Headers.Location
+                    }
+                    $anonymousAccessDenied = Test-SmokeAnonymousResponse $statusCode -RequireDenial:$RequireAnonymousDenial -ManagedLoginRedirect:$anonymousLoginRedirect
+                    $observation.Reason = if ($anonymousAccessDenied) { 'AnonymousDenied' }
+                        elseif ($anonymousLoginRedirect) { 'ManagedLoginRedirect' }
+                        else { 'ReachabilityOnly' }
+                }
+                elseif ($scenario -eq 'DeniedViewer') {
+                    if ($statusCode -ne 403) { throw 'Unexpected status.' }
+                    $observation.Reason = 'Forbidden'
+                }
+                elseif ($scenario -eq 'WrongAudience') {
+                    if ($statusCode -ne 401) { throw 'Unexpected status.' }
+                    $observation.Reason = 'Unauthorized'
+                }
+                else {
+                    if ($statusCode -ne 200) { throw 'Unexpected status.' }
+                    $observation.Reason = 'InvalidBody'
+                    $limit = if ($split) { [AzdValidation.HostedReport]::Limit($path) } else { 32MB }
+                    if ($response.Content.Headers.ContentLength -gt $limit) { throw 'Oversized body.' }
+                    $stream = $response.Content.ReadAsStreamAsync($deadline.Token).GetAwaiter().GetResult()
+                    $files[$path] = [AzdValidation.HostedReport]::Read($stream, $limit, $deadline.Token)
+                    if ($null -ne $response.Content.Headers.ContentLength -and
+                        $files[$path].Length -ne $response.Content.Headers.ContentLength) { throw 'Incomplete body.' }
+                }
+            } finally {
+                if ($response) { $response.Dispose() }
+                $request.Dispose()
+            }
+        }
+        if ($scenario -eq 'AllowedViewer') {
+            $observation.Remove('AssetPath')
+            $observation.Remove('AssetStatusCode')
+            $observation.Reason = 'InvalidReport'
+            $report = [AzdValidation.HostedReport]::Measure($files, $uri, $mode.ComputeKind, (Get-UpstreamCompatibilityLock).commit, $deadline.Token)
+            if ($report.ReportSha256 -ne $ExpectedHostedReportSha256) {
+                $observation.Reason = 'ReportMismatch'
+                throw 'Unexpected report.'
+            }
+            $observation.RequiredAssetsVerified = $paths.Count - 1
+            $observation.Report = $report
+            $observation.ReportVerified = $true
+            $observation.Reason = 'ReportMatched'
+        }
+        elseif ($scenario -eq 'SelfContained') {
+            if ([Text.Encoding]::UTF8.GetString($files['']) -match 'The dashboard has not been generated yet') {
+                throw 'Placeholder.'
+            }
+            $observation.Reason = 'ReachabilityOnly'
+        }
+    } catch {
+        if ($deadline.IsCancellationRequested) { $observation.Reason = 'Timeout' }
+        $status = if ($observation.Contains('AssetStatusCode')) { $observation.AssetStatusCode } else { $observation.HttpStatusCode }
+        $failure = [InvalidOperationException]::new("Hosted check failed ($scenario, $($observation.Reason), HTTP $status).")
+        $failure.Data['HostedObservation'] = [pscustomobject]$observation
+        throw $failure
+    } finally {
+        $deadline.Dispose()
+        $client.Dispose()
     }
-    else {
-        if ($statusCode -ne 200) {
-            throw "Authenticated hosted surface returned HTTP status $statusCode."
-        }
-        if ($responseContent -match 'The dashboard has not been generated yet') {
-            throw 'Authenticated hosted surface is still serving the placeholder dashboard.'
-        }
-    }
+    $result.HostedObservation = [pscustomobject]$observation
     $result.ContainerAppResourceId = $app.ResourceId
     $result.AnonymousAccessDenied = $anonymousAccessDenied
     $result.AnonymousLoginRedirect = $anonymousLoginRedirect
     $result.ContainerAppName = $resolvedContainerAppName
     $result.ContainerAppUrl = $uri
-    $result.HttpStatusCode = $statusCode
+    $result.HttpStatusCode = $observation.HttpStatusCode
 }
 
 [PSCustomObject]$result

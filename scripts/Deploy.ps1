@@ -12,7 +12,8 @@ param(
     [switch]$ManualOnly,
     [switch]$RunSmokeTest,
     [switch]$RequireManagedHostedAuth,
-    [string]$AccessToken
+    [string]$AccessToken,
+    [string]$ExpectedHostedReportSha256
 )
 
 Set-StrictMode -Version Latest
@@ -34,6 +35,18 @@ if ($ManualOnly) {
     Assert-ManualAutomationMode -Mode $mode
     if (-not $PlanOnly -and -not $SkipProvision) {
         throw '-ManualOnly requires -SkipProvision for publication to a separately provisioned isolated Automation account.'
+    }
+}
+
+# Fail before provisioning if the requested bearer smoke cannot verify its output.
+if ($RunSmokeTest -and -not $PlanOnly -and ($ExpectedHostedReportSha256 -or -not [string]::IsNullOrWhiteSpace($AccessToken))) {
+    $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
+    if ($mode.RequiresHostedSurface -and $mode.EffectivePackageMode -in @('hosted','dual')) {
+        if ([string]::IsNullOrWhiteSpace($AccessToken) -or $ExpectedHostedReportSha256 -notmatch '\A[0-9a-f]{64}\z') {
+            throw 'Hosted viewer smoke requires a bearer and an independently approved hosted report SHA-256.'
+        }
+    } elseif ($ExpectedHostedReportSha256) {
+        throw 'Expected hosted report SHA-256 requires a hosted split-assets report.'
     }
 }
 
@@ -104,7 +117,9 @@ if ($RunSmokeTest) {
             $requireDenial = -not $skipAuthSetup
         }
     }
-    & (Join-Path $PSScriptRoot 'Test-LiveDeployment.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId `
+    $expectation = @{}
+    if ($ExpectedHostedReportSha256) { $expectation.ExpectedHostedReportSha256 = $ExpectedHostedReportSha256 }
+    & (Join-Path $PSScriptRoot 'Test-LiveDeployment.ps1') @expectation -SubscriptionId $SubscriptionId -TenantId $TenantId `
         -ResourceGroupName $resolvedResourceGroupName -AccessToken $AccessToken `
         -RequireAnonymousDenial:$requireDenial -AllowManagedLoginRedirect:$requireDenial
 }

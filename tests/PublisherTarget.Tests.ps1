@@ -1006,4 +1006,285 @@ param([string]`$RepositoryUrl, [string]`$Ref, [string]`$RepositoryPath)
         $global:pub.State='Disabled'
         {Get-AzAccessToken -Url "https://management.azure.com/subscriptions/$($global:pub.Subscription)/resourceGroups/rg"} | Should -Throw '*Enabled*'
     }
+    Context 'Hosted report evidence' -Tag HostedReport {
+        BeforeAll {
+            function Compress-Example([string]$Json) {
+                $buffer = [IO.MemoryStream]::new()
+                $gzip = [IO.Compression.GZipStream]::new($buffer, [IO.Compression.CompressionMode]::Compress)
+                $gzip.Write([Text.Encoding]::UTF8.GetBytes($Json))
+                $gzip.Dispose()
+                return ,$buffer.ToArray()
+            }
+            function Get-ExampleHash([byte[]]$Bytes) {
+                [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($Bytes))
+            }
+
+            $script:origin = 'https://ca.fixture.westus.azurecontainerapps.io'
+            $script:approved = Join-Path $TestDrive 'approved'
+            $script:dashboard = 'VulnerabilityDashboard.Hosted.html'
+            $script:assets = 'VulnerabilityDashboard.Hosted.assets'
+            $script:payload = '{"vulnsFormat":"columns-v1","vulns":{"d":[0,0],"c":[0,1],"s":[0,0],"v":[0,0],"f":[0,0],"l":[0,0],"ua":[0,0],"u":[0,0],"dp":[[],[]],"rp":[[],[]]},"lookups":{"devices":[{"id":"synthetic-device"}],"cves":["a","b"]}}'
+            $bytes = Compress-Example $payload
+            $script:hash = Get-ExampleHash $bytes
+            $script:summary = '{"version":1,"meta":{"payloadSha256":"HASH","vulnCount":2,"deviceCount":1,"cveCount":2},"filterCatalog":{"devices":[{}]}}'.Replace('HASH',$hash)
+            $script:sidecar = '{"Version":"dashboard-validation-sidecar-v1","DashboardPayloadMatchesNormalizedPayload":true,"PayloadSha256":"HASH","DashboardPayloadSha256":"HASH","PayloadRowCount":2,"DashboardPayloadRowCount":2,"DeviceCount":1,"CveCount":2}'.Replace('HASH',$hash)
+            $html = @'
+<main id="dashboardMain"></main>
+<link rel="stylesheet" href="VulnerabilityDashboard.Hosted.assets/runtime/dashboard.css">
+<script src="VulnerabilityDashboard.Hosted.assets/runtime/pako.js"></script>
+<script id="dashboardConfig" type="application/json">
+{"deliveryMode":"split-assets","hostedAssetLayout":"grouped-v1","payloadSummaryUrl":"VulnerabilityDashboard.Hosted.assets/data/summary.json","payloadUrl":"VulnerabilityDashboard.Hosted.assets/data/payload.json.gz","chartJsUrl":"VulnerabilityDashboard.Hosted.assets/vendor/chart.js"}
+</script>
+<script src="VulnerabilityDashboard.Hosted.assets/runtime/dashboard.js"></script>
+'@
+            $script:example = @{ '/' = [Text.Encoding]::UTF8.GetBytes($html) }
+            foreach ($file in 'runtime/dashboard.css','runtime/dashboard.js','runtime/pako.js','vendor/chart.js','data/summary.json','data/payload.json.gz') {
+                $relative = "$assets/$file"
+                $content = if ($file -eq 'data/summary.json') { $summary } else { 'synthetic' }
+                $example["/$relative"] = [Text.Encoding]::UTF8.GetBytes($content)
+                New-Item -ItemType Directory -Force (Split-Path "$approved/$relative") | Out-Null
+            }
+            $example["/$assets/data/payload.json.gz"] = $bytes
+            foreach ($route in $example.Keys) {
+                $file = if ($route -eq '/') { $dashboard } else { $route.TrimStart('/') }
+                [IO.File]::WriteAllBytes("$approved/$file", $example[$route])
+            }
+            [IO.File]::WriteAllText("$approved/$dashboard.validation.json", $sidecar)
+            $script:expected = @{}
+            foreach ($kind in 'functionapp','automation') {
+                $expected[$kind] = & "$root/scripts/Get-HostedReportFingerprint.ps1" -Directory $approved -Origin $origin -ComputeKind $kind
+            }
+
+            # Replace only the HTTP send in a private test copy. Existing publisher fixtures handle ARM and blob HEAD.
+            $source = Get-Content "$root/scripts/Test-LiveDeployment.ps1" -Raw
+            $send = '$response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()'
+            $source.Split($send).Count | Should -Be 2
+            $fake = @'
+$probe = $global:pub.Probe
+$probe.Calls.Add($request.RequestUri.AbsoluteUri)
+$request.Method.Method | Should -BeExactly 'GET'
+$handler.AllowAutoRedirect | Should -BeFalse
+$handler.UseCookies | Should -BeFalse
+$deadline.Token.CanBeCanceled | Should -BeTrue
+[string]$request.Headers.Authorization | Should -BeExactly $probe.Header
+if ($probe.Timeout) { $deadline.Cancel(); throw 'synthetic-device' }
+$status = if ($path) { $probe.AssetStatus } else { $probe.Status }
+$response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]$status)
+$response.Content = [Net.Http.ByteArrayContent]::new($probe.Files[$route])
+if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
+'@
+            $script:smoke = "$root/scripts/Test-FixtureSmoke.ps1"
+            Set-Content $smoke $source.Replace($send, $fake) -NoNewline
+        }
+
+        BeforeEach {
+            $env:WEB_KIND = 'containerapp'
+            $global:pub.AllowBlobRead = $true
+            $global:pub.Probe = @{
+                Calls = [Collections.Generic.List[string]]::new()
+                Files = $example.Clone()
+                Header = 'Bearer synthetic-marker'
+                Status = 200
+                AssetStatus = 200
+                Timeout = $false
+                Location = $null
+            }
+            $script:options = @{ ResourceGroupName='rg'; StorageAccountName='reportstore'; ContainerAppName='ca'; MaxAttempts=1; DelaySeconds=0 }
+        }
+
+        It 'rejects missing approval before deployment' {
+            { & "$root/scripts/Deploy.ps1" @target -RunSmokeTest -AccessToken synthetic-marker } |
+                Should -Throw '*independently approved*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+
+        It 'rejects an inconsistent independent sidecar for <Field>' -ForEach @(
+            @{ Field='PayloadSha256'; Value=('0'*64) }
+            @{ Field='DashboardPayloadMatchesNormalizedPayload'; Value=$false }
+            @{ Field='DeviceCount'; Value=2 }
+            @{ Field='DashboardPayloadRowCount'; Value=3 }
+            @{ Field='CveCount'; Value='2' }
+        ) {
+            $sidecarFile = "$approved/$dashboard.validation.json"
+            $changed = $sidecar | ConvertFrom-Json -AsHashtable
+            $changed[$Field] = $Value
+            try {
+                [IO.File]::WriteAllText($sidecarFile, ($changed | ConvertTo-Json))
+                { & "$root/scripts/Get-HostedReportFingerprint.ps1" -Directory $approved -Origin $origin -ComputeKind functionapp } |
+                    Should -Throw '*normalized validation sidecar*'
+            } finally {
+                [IO.File]::WriteAllText($sidecarFile, $sidecar)
+            }
+        }
+
+        It 'bounds stream reads without a declared length and honors cancellation' {
+            $stream = [IO.MemoryStream]::new([byte[]]::new(16385))
+            $cancel = [Threading.CancellationTokenSource]::new()
+            try {
+                { [AzdValidation.HostedReport]::Read($stream,16384,$cancel.Token) } | Should -Throw
+                $stream.Position = 0
+                $cancel.Cancel()
+                { [AzdValidation.HostedReport]::Read($stream,16385,$cancel.Token) } | Should -Throw
+                $stream.Position | Should -Be 0
+            } finally {
+                $stream.Dispose()
+                $cancel.Dispose()
+            }
+        }
+
+        It 'caps inflated payloads independently of the compressed size' {
+            $buffer = [IO.MemoryStream]::new()
+            $gzip = [IO.Compression.GZipStream]::new($buffer,[IO.Compression.CompressionMode]::Compress)
+            $block = [byte[]]::new(1MB)
+            try {
+                foreach ($i in 1..33) { $gzip.Write($block) }
+            } finally { $gzip.Dispose() }
+            $inputStream = [IO.MemoryStream]::new($buffer.ToArray())
+            $buffer.Dispose()
+            $inputStream.Length | Should -BeLessThan 8MB
+            $decoder = [IO.Compression.GZipStream]::new($inputStream,[IO.Compression.CompressionMode]::Decompress)
+            try {
+                { [AzdValidation.HostedReport]::Read($decoder,32MB,[Threading.CancellationToken]::None) } | Should -Throw
+            } finally { $decoder.Dispose() }
+        }
+
+        It 'keeps viewer observations separate from managed anonymous checks' {
+            { & $smoke @target @options -RequireAnonymousDenial -AccessToken synthetic-marker -ViewerScenario DeniedViewer } |
+                Should -Throw '*cannot be tested with a bearer*'
+            { & $smoke @target @options -ViewerScenario WrongAudience } | Should -Throw '*explicit bearer*'
+            $global:pub.Probe.Calls.Count | Should -Be 0
+            $global:pub.BlobReads | Should -Be 0
+        }
+
+        It 'checks <Kind> served content for <Case>' -ForEach @(
+            foreach ($kind in 'functionapp','automation') {
+                foreach ($case in 'match','empty','unrelated','stale marker','placeholder','same counts different payload','stale summary','runtime drift','asset redirect','oversize','timeout','bad gzip','duplicate property','bad index','wrong column length','bad counts','bad hash','wrong lane','wrong origin','missing approval','allowed forbidden') {
+                    @{ Kind=$kind; Case=$case }
+                }
+            }
+        ) {
+            $env:COMPUTE_KIND = $Kind
+            $probe = $global:pub.Probe
+            $files = $probe.Files
+            $approval = $expected[$Kind].ReportSha256
+            $reason = 'InvalidReport'
+            switch ($Case) {
+                'empty' { $files['/'] = [byte[]]::new(0); $reason = 'InvalidBody' }
+                'unrelated' { $files['/'] = 'unrelated page' }
+                'stale marker' { $files['/'] = 'Prior run fixture' }
+                'placeholder' { $files['/'] = 'The dashboard has not been generated yet' }
+                'same counts different payload' {
+                    $changed = Compress-Example $payload.Replace('synthetic-device','other-device')
+                    $files["/$assets/data/payload.json.gz"] = $changed
+                    $files["/$assets/data/summary.json"] = $summary.Replace($hash,(Get-ExampleHash $changed))
+                    $reason = 'ReportMismatch'
+                }
+                'stale summary' { $files["/$assets/data/summary.json"] = $summary + ' '; $reason = 'ReportMismatch' }
+                'runtime drift' { $files["/$assets/runtime/dashboard.js"] = 'changed'; $reason = 'ReportMismatch' }
+                'asset redirect' { $probe.AssetStatus = 302; $probe.Location='https://other.invalid/private'; $reason='UnexpectedStatus' }
+                'oversize' { $files['/'] = [byte[]]::new(1MB+1); $reason='InvalidBody' }
+                'timeout' { $probe.Timeout=$true; $reason='Timeout' }
+                'bad gzip' { $files["/$assets/data/payload.json.gz"] = 'invalid gzip' }
+                { $_ -in 'duplicate property','bad index','wrong column length' } {
+                    $invalid = switch ($Case) {
+                        'duplicate property' { $payload.Replace('"c":[0,1]', '"c":[0,1],"c":[0,1]') }
+                        'bad index' { $payload.Replace('"c":[0,1]', '"c":[0,2]') }
+                        'wrong column length' { $payload.Replace('"c":[0,1]', '"c":[0]') }
+                    }
+                    $changed = Compress-Example $invalid
+                    $files["/$assets/data/payload.json.gz"] = $changed
+                    $files["/$assets/data/summary.json"] = $summary.Replace($hash,(Get-ExampleHash $changed))
+                }
+                'bad counts' { $files["/$assets/data/summary.json"] = $summary.Replace('"cveCount":2','"cveCount":1') }
+                'bad hash' { $files["/$assets/data/summary.json"] = $summary.Replace($hash,('0'*64)) }
+                'wrong lane' { $approval = $expected[(@('automation','functionapp') -ne $Kind)[0]].ReportSha256; $reason='ReportMismatch' }
+                'wrong origin' {
+                    $approval = (& "$root/scripts/Get-HostedReportFingerprint.ps1" -Directory $approved -Origin 'https://other.fixture.azurecontainerapps.io' -ComputeKind $Kind).ReportSha256
+                    $reason = 'ReportMismatch'
+                }
+                'missing approval' { $approval = '' }
+                'allowed forbidden' { $probe.Status = 403; $reason='UnexpectedStatus' }
+            }
+            foreach ($key in @($files.Keys)) {
+                if ($files[$key] -is [string]) { $files[$key] = [Text.Encoding]::UTF8.GetBytes($files[$key]) }
+            }
+            $run = { & $smoke @target @options -AccessToken synthetic-marker -ExpectedHostedReportSha256 $approval }
+            if ($Case -eq 'match') {
+                $result = & $run
+                $observed = $result.HostedObservation
+                $observed.ReportVerified | Should -BeTrue
+                $observed.RequiredAssetsVerified | Should -Be 6
+                $observed.Reason | Should -BeExactly 'ReportMatched'
+                $observed.Report.ReportSha256 | Should -BeExactly $approval
+                $observed.Report.PayloadSha256 | Should -BeExactly $hash
+                $observed.Report.RowCount | Should -Be 2
+                $observed.Report.DeviceCount | Should -Be 1
+                $observed.Report.CveCount | Should -Be 2
+                $probe.Calls.Count | Should -Be 7
+                foreach ($route in $example.Keys) { $probe.Calls | Should -Contain "$origin$route" }
+            } elseif ($Case -eq 'missing approval') {
+                $run | Should -Throw '*independently approved*'
+                $probe.Calls.Count | Should -Be 0
+                $global:pub.BlobReads | Should -Be 0
+                return
+            } else {
+                $failure = $run | Should -Throw '*Hosted check failed*' -PassThru
+                $observed = $failure.Exception.Data['HostedObservation']
+                $observed.ReportVerified | Should -BeFalse
+                $observed.Reason | Should -BeExactly $reason
+                if ($Case -eq 'asset redirect') {
+                    $observed.AssetStatusCode | Should -Be 302
+                    $probe.Calls.Count | Should -Be 2
+                }
+            }
+            $observed.ComputeKind | Should -BeExactly $Kind
+            $observed.Scenario | Should -BeExactly 'AllowedViewer'
+            ($observed | ConvertTo-Json -Depth 5) | Should -Not -Match 'synthetic-|other.invalid|https://'
+            $global:pub.BlobReads | Should -Be 7
+            $global:pub.Writes.Count | Should -Be 0
+        }
+
+        It 'separates <Kind> <Scenario> status <Status>' -ForEach @(
+            foreach ($kind in 'functionapp','automation') {
+                foreach ($scenario in 'Anonymous','DeniedViewer','WrongAudience') {
+                    foreach ($status in 200,302,401,403) {
+                        @{ Kind=$kind; Scenario=$scenario; Status=$status }
+                    }
+                }
+            }
+        ) {
+            $env:COMPUTE_KIND = $Kind
+            $probe = $global:pub.Probe
+            $probe.Status = $Status
+            $probe.Location = '/.auth/login/aad?private=synthetic-marker'
+            if ($Scenario -eq 'Anonymous') {
+                $probe.Header = ''
+                $options.RequireAnonymousDenial = $true
+                $options.AllowManagedLoginRedirect = $true
+                $success = $Status -in 302,401,403
+            } else {
+                $options.AccessToken = 'synthetic-marker'
+                $options.ViewerScenario = $Scenario
+                $success = ($Scenario -eq 'DeniedViewer' -and $Status -eq 403) -or ($Scenario -eq 'WrongAudience' -and $Status -eq 401)
+            }
+            $run = { & $smoke @target @options }
+            if ($success) {
+                $observed = (& $run).HostedObservation
+                $expectedReason = if ($Status -eq 302) { 'ManagedLoginRedirect' }
+                    elseif ($Scenario -eq 'Anonymous') { 'AnonymousDenied' }
+                    elseif ($Status -eq 401) { 'Unauthorized' } else { 'Forbidden' }
+                $observed.Reason | Should -BeExactly $expectedReason
+            } else {
+                $failure = $run | Should -Throw '*Hosted check failed*' -PassThru
+                $observed = $failure.Exception.Data['HostedObservation']
+                $observed.Reason | Should -BeExactly 'UnexpectedStatus'
+            }
+            $observed.Scenario | Should -BeExactly $Scenario
+            $observed.HttpStatusCode | Should -Be $Status
+            $observed.ReportVerified | Should -BeFalse
+            ($observed | ConvertTo-Json) | Should -Not -Match 'synthetic-|https://|private'
+            $probe.Calls.Count | Should -Be 1
+            $global:pub.Writes.Count | Should -Be 0
+        }
+    }
 }
