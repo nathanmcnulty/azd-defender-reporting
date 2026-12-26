@@ -55,6 +55,77 @@ Describe 'Bundled upstream release' {
         }
     }
 
+    Context 'Function source packaging' {
+        BeforeAll {
+            $moduleRoot = Join-Path $TestDrive 'modules'
+            $accounts = New-Item -ItemType Directory -Path "$moduleRoot/Az.Accounts/5.5.0" -Force
+            New-ModuleManifest -Path "$accounts/Az.Accounts.psd1" -ModuleVersion '5.5.0'
+            # The upstream builder validates a module manifest and at least five files.
+            1..4 | ForEach-Object { Set-Content -LiteralPath "$accounts/fixture$_.txt" -Value 'synthetic module' }
+            $originalModulePath = $env:PSModulePath
+            $env:PSModulePath = $moduleRoot + [IO.Path]::PathSeparator + (Join-Path $PSHOME 'Modules')
+        }
+
+        AfterAll { $env:PSModulePath = $originalModulePath }
+
+        BeforeEach {
+            # Use the verified source and its real builder with only Git identity stubbed.
+            $bundle = & $script:resolver
+            $caseRoot = New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid()))
+            $checkout = Join-Path $caseRoot 'checkout'
+            Copy-Item -LiteralPath $bundle.ResolvedPath -Destination $checkout -Recurse -Force
+            $app = Join-Path $checkout 'azure/function-app'
+            $zip = Join-Path $caseRoot 'source.zip'
+            function git {
+                if (($args -join ' ') -ne "-C $checkout rev-parse HEAD") { throw 'Unexpected Git operation.' }
+                $global:LASTEXITCODE = 0
+                $bundle.Commit
+            }
+        }
+
+        It 'packages only runtime files and newly staged Az.Accounts from a dirty checkout' {
+            foreach ($path in 'local.settings.json', 'test/sample.json', '.vscode/settings.json', '.gitkeep',
+                'scratch-notes.md', 'old.zip', 'ExportAndGenerate/notes.txt', 'Modules/Leftover/stale.psm1',
+                'ExportAndGenerate/run.ps1') {
+                $file = Join-Path $app $path
+                New-Item -ItemType Directory -Path (Split-Path $file) -Force | Out-Null
+                Set-Content -LiteralPath $file -Value 'synthetic leftover' -NoNewline
+            }
+            $result = & $script:publisher -BuildOnly -RepositoryPath $checkout -OutputPath $zip | Select-Object -Last 1
+            (Get-FileHash -LiteralPath $zip).Hash | Should -Be $result.PackageSha256
+            $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+                $names = @($archive.Entries | Where-Object Name | ForEach-Object FullName)
+                # Compress-Archive omits the dotfile on Unix.
+                @($names | Where-Object { $_ -cne '.funcignore' } | Sort-Object) | Should -BeExactly @(
+                    'ExportAndGenerate/function.json'
+                    'ExportAndGenerate/run.ps1'
+                    'host.json'
+                    'Modules/Az.Accounts/5.5.0/Az.Accounts.psd1'
+                    1..4 | ForEach-Object { "Modules/Az.Accounts/5.5.0/fixture$_.txt" }
+                    'profile.ps1'
+                    'requirements.psd1'
+                )
+                $manifest = Get-Content -LiteralPath $result.ManifestPath -Raw | ConvertFrom-Json
+                $entry = $archive.GetEntry('ExportAndGenerate/run.ps1').Open()
+                try { (Get-FileHash -InputStream $entry).Hash | Should -Be $manifest.functionAppEntryPointSha256 }
+                finally { $entry.Dispose() }
+            }
+            finally { $archive.Dispose() }
+            Get-Content -LiteralPath "$app/ExportAndGenerate/run.ps1" -Raw | Should -BeExactly 'synthetic leftover'
+        }
+
+        It 'fails before building when <_> is missing' -ForEach @(
+            'host.json', 'profile.ps1', 'requirements.psd1', 'ExportAndGenerate/function.json'
+        ) {
+            Remove-Item -LiteralPath (Join-Path $app $_)
+            { & $script:publisher -BuildOnly -RepositoryPath $checkout -OutputPath $zip } |
+                Should -Throw "*Required Function App input*$_*"
+            Test-Path -LiteralPath $zip | Should -BeFalse
+            Test-Path -LiteralPath "$caseRoot/source.manifest.json" | Should -BeFalse
+        }
+    }
+
     It 'rejects changed released package bytes before publication' {
         try {
             Add-Content -LiteralPath $script:functionPackage -Value 'tampered'

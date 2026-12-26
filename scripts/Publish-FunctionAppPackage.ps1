@@ -323,7 +323,42 @@ else {
     Write-Output ("Building Function App package with upstream script: {0}" -f $buildScriptPath)
     New-Item -Path (Split-Path -Path $resolvedOutputPath -Parent) -ItemType Directory -Force | Out-Null
     New-Item -Path (Split-Path -Path $resolvedMetadataPath -Parent) -ItemType Directory -Force | Out-Null
-    & $buildScriptPath -OutputPath $resolvedOutputPath -MetadataPath $resolvedMetadataPath
+    # The upstream builder packages the whole Function directory, including ignored
+    # files. Give it a fresh tree so local settings and prior outputs never enter it.
+    $app = Join-Path $upstreamRepo.ResolvedPath 'azure/function-app'
+    $inputs = @('host.json', 'profile.ps1', 'requirements.psd1', 'ExportAndGenerate/function.json')
+    $requiredFiles = $inputs + 'ExportAndGenerate/run.ps1'
+    $prebuilt = -not (Test-Path -LiteralPath (Join-Path $upstreamRepo.ResolvedPath 'build/azure/Build-FunctionApp.ps1') -PathType Leaf)
+    if ($prebuilt) { $inputs = $requiredFiles }
+    if (Test-Path -LiteralPath (Join-Path $app '.funcignore') -PathType Leaf) { $inputs += '.funcignore' }
+
+    $stage = [IO.Directory]::CreateTempSubdirectory('function-source-').FullName
+    try {
+        $payload = Join-Path $stage 'azure/function-app'
+        New-Item -ItemType Directory -Path (Join-Path $payload 'ExportAndGenerate') -Force | Out-Null
+        foreach ($name in $inputs) {
+            $file = Join-Path $app $name
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+                throw "Required Function App input is missing: $name"
+            }
+            Copy-Item -LiteralPath $file -Destination (Join-Path $payload $name) -Force
+        }
+        if ($prebuilt) {
+            # Upstream also accepts releases with a generated entry point and staged module.
+            New-Item -ItemType Directory -Path (Join-Path $payload 'Modules') | Out-Null
+            Copy-Item -LiteralPath (Join-Path $app 'Modules/Az.Accounts') -Destination (Join-Path $payload 'Modules') -Recurse -Force
+        }
+        foreach ($directory in 'build', 'src') {
+            $path = Join-Path $upstreamRepo.ResolvedPath $directory
+            if (Test-Path -LiteralPath $path -PathType Container) {
+                Copy-Item -LiteralPath $path -Destination $stage -Recurse -Force
+            }
+        }
+        & (Join-Path $stage 'build/Build-FunctionAppPackage.ps1') -OutputPath $resolvedOutputPath -MetadataPath $resolvedMetadataPath
+    }
+    finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force
+    }
     if (-not (Test-Path -LiteralPath $resolvedMetadataPath -PathType Leaf)) {
         throw "Upstream package manifest was not created: $resolvedMetadataPath"
     }
@@ -346,6 +381,31 @@ if ($actualHash -ne $expectedHash) {
 $packageInfo = Get-Item -LiteralPath $resolvedPackagePath
 if ([int64]$manifest.packageSizeBytes -ne $packageInfo.Length) {
     throw "Manifest packageSizeBytes does not match the built package at '$resolvedPackagePath'."
+}
+
+if (-not $useReleasedPackage) {
+    # Check the actual build artifact before either publication or lock refresh.
+    $archive = [IO.Compression.ZipFile]::OpenRead($resolvedPackagePath)
+    try {
+        $members = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($entry in $archive.Entries) {
+            if (-not $entry.Name) { continue }
+            $name = $entry.FullName
+            $moduleFile = $name.StartsWith('Modules/Az.Accounts/', [StringComparison]::Ordinal)
+            if (-not $members.Add($name) -or ($name -cnotin $requiredFiles -and $name -cne '.funcignore' -and -not $moduleFile)) {
+                throw "Unexpected Function App package member: $name"
+            }
+        }
+        foreach ($name in $requiredFiles) {
+            if (-not $members.Contains($name)) {
+                throw "Missing Function App package member: $name"
+            }
+        }
+        if (-not ($members -cmatch '^Modules/Az\.Accounts/(?:[^/]+/)?Az\.Accounts\.psd1$')) {
+            throw 'Missing packaged Az.Accounts module manifest.'
+        }
+    }
+    finally { $archive.Dispose() }
 }
 
 $result = [PSCustomObject]@{
