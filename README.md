@@ -177,7 +177,7 @@ The publish entrypoint also supports a non-mutating plan mode:
 .\scripts\Deploy.ps1 -PlanOnly
 ```
 
-GitHub Actions runs this suite for pull requests, `main`, weekly schedules, and manual dispatch. A second workflow tests the latest upstream release before opening a lock-update pull request. The opt-in OIDC live-smoke workflow is enabled with the `AZURE_SMOKE_ENABLED=true` repository variable and validates storage artifacts and required hosted assets. For hosted deployments with wrapper-managed Easy Auth, it also requires an anonymous denial or a redirect to the same app’s Entra sign-in endpoint. The check does not sign in or follow the redirect.
+GitHub Actions runs this suite for pull requests, `main`, weekly schedules, and manual dispatch. A second workflow tests the latest upstream release before opening a lock-update pull request. The opt-in OIDC live-smoke workflow is enabled with the `AZURE_SMOKE_ENABLED=true` repository variable and validates storage artifacts and required hosted assets. For hosted deployments with wrapper-managed Easy Auth, it also requires an anonymous denial or a redirect to the same app’s Entra sign-in endpoint. The check does not sign in or follow the redirect. Before enabling it, configure exactly one [managed viewer selection](docs/validation.md#managed-hosted-authentication). The scheduled and manual runs have no tenant-wide fallback.
 
 Protect `main` by requiring the **Validate wrapper contracts / validate** check, requiring pull requests and at least one approval, dismissing stale approvals, requiring conversations to be resolved, and preventing force pushes and branch deletion.
 

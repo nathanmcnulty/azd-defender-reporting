@@ -117,25 +117,6 @@ function Test-ExactGroupAssignment {
     catch { throw 'Managed hosted auth could not verify the complete group assignment inventory.' }
 }
 
-function Resolve-ManagedAudience {
-    param([string]$Group)
-
-    # A failed or conflicting azd read cannot authorize opening up an existing app.
-    $hasAzd = $null -ne (Get-Command -Name azd -ErrorAction SilentlyContinue)
-    $selected = Get-AzdEnvironmentValues -Refresh -RequireSuccessfulRead:$hasAzd
-    $groups = @($Group, $env:HOSTED_AUTH_SECURITY_GROUP, $selected['HOSTED_AUTH_SECURITY_GROUP']) |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-    $choices = @($env:HOSTED_AUTH_ALLOW_TENANT_WIDE, $selected['HOSTED_AUTH_ALLOW_TENANT_WIDE']) |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-    if (@($groups).Count -gt 1 -or @($choices).Count -gt 1 -or
-        ($choices -and $choices -notmatch '\A(?:true|false)\z') -or ($groups -and $choices -eq 'true')) {
-        throw 'Ambiguous managed viewer policy. Select only one group or explicit tenant-wide access.'
-    }
-    if ($groups) { return [string]$groups }
-    if ($choices -eq 'true') { return '' }
-    throw 'Select a managed viewer group or explicitly set HOSTED_AUTH_ALLOW_TENANT_WIDE=true before publishing.'
-}
-
 function Assert-ManagedIngress {
     $fresh = Get-AzCliJson -Arguments $containerAppArguments
     Assert-PublishResourceId -Resource $fresh -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.App/containerApps' -Name $ContainerAppName
@@ -154,19 +135,58 @@ function Assert-NoAdditionalViewerPolicy {
     }
 }
 
+# Normalize object key order, retaining array order, empty collections, nulls
+# and scalar types. Only a digest travels between planning and application.
+function ConvertTo-OrderedAuthValue {
+    param($Value)
+
+    if ($Value -is [array]) {
+        $items = [object[]]::new($Value.Count)
+        for ($i = 0; $i -lt $items.Length; $i++) {
+            $items[$i] = ConvertTo-OrderedAuthValue $Value[$i]
+        }
+        return ,$items
+    }
+    if ($null -ne $Value -and $Value.GetType() -eq [System.Management.Automation.PSCustomObject]) {
+        $fields = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($field in $Value.PSObject.Properties) {
+            $fields.Add($field.Name, (ConvertTo-OrderedAuthValue $field.Value))
+        }
+        return $fields
+    }
+    return $Value
+}
+
+function Get-AuthPolicyDigest {
+    param($Properties)
+
+    $ordered = ConvertTo-OrderedAuthValue $Properties
+    $json = ConvertTo-Json -InputObject $ordered -Depth 100 -Compress -WarningAction Stop
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)))
+}
+
+function Assert-ManagedWriteTarget {
+    Assert-ManagedIngress
+    $latest = Get-ManagedAuthBinding
+    if ($latest.PolicyDigest -cne $currentAuthState.PolicyDigest) {
+        throw 'Managed hosted auth policy changed before apply. Review current configuration.'
+    }
+}
+
 function Get-ManagedAuthBinding {
     $config = Get-ManagedAuthObject -Url $authConfigUrl -AllowNotFound
-    if ($null -eq $config) { return [pscustomobject]@{ Enabled=$false; ClientId='' } }
+    if ($null -eq $config) { return [pscustomobject]@{ Enabled=$false; ClientId=''; PolicyDigest='absent' } }
     if ($config.id -isnot [string] -or -not $config.id.Equals("$($containerApp.id)/authConfigs/current", [StringComparison]::OrdinalIgnoreCase) -or
         $config.properties.platform.enabled -isnot [bool]) { throw 'Invalid existing managed authentication binding.' }
 
+    $digest = Get-AuthPolicyDigest $config.properties
     $enabled = $config.properties.platform.enabled
     $providers = $config.properties.PSObject.Properties['identityProviders']?.Value
-    if ($null -eq $providers -and -not $enabled) { return [pscustomobject]@{ Enabled=$false; ClientId='' } }
+    if ($null -eq $providers -and -not $enabled) { return [pscustomobject]@{ Enabled=$false; ClientId=''; PolicyDigest=$digest } }
     $aad = $providers.azureActiveDirectory
     Assert-NoAdditionalViewerPolicy $aad.validation
     Assert-ManagedObjectId $aad.registration.clientId
-    return [pscustomobject]@{ Enabled=$enabled; ClientId=$aad.registration.clientId }
+    return [pscustomobject]@{ Enabled=$enabled; ClientId=$aad.registration.clientId; PolicyDigest=$digest }
 }
 
 function Assert-ManagedRegistration {

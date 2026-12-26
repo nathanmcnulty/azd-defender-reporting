@@ -202,7 +202,7 @@ function Resolve-ExistingServicePrincipal {
 function Ensure-ServicePrincipal {
     param([string]$AppClientId, $ExistingPrincipal)
     if ($null -ne $ExistingPrincipal) { return $ExistingPrincipal }
-    Assert-ManagedIngress
+    Assert-ManagedWriteTarget
     return Invoke-AzRestJson -Method POST -Url "$graphApiBaseUrl/v1.0/servicePrincipals" -Body (@{ appId = $AppClientId } | ConvertTo-Json)
 }
 
@@ -239,7 +239,7 @@ function Ensure-DelegatedPermissionGrant {
         scope = 'openid email profile'
     } | ConvertTo-Json
 
-    Assert-ManagedIngress
+    Assert-ManagedWriteTarget
     try {
         Invoke-AzRestJson -Method POST -Url "$graphApiBaseUrl/v1.0/oauth2PermissionGrants" -Body $grantBody | Out-Null
     }
@@ -273,7 +273,7 @@ function Ensure-ServicePrincipalAssignmentRequirement {
         }
         return
     }
-    Assert-ManagedIngress
+    Assert-ManagedWriteTarget
     $patchBody = @{ appRoleAssignmentRequired = $Required } | ConvertTo-Json
     Invoke-AzRestJson -Method PATCH -Url "$graphApiBaseUrl/v1.0/servicePrincipals/$ServicePrincipalObjectId" -Body $patchBody | Out-Null
 }
@@ -293,7 +293,7 @@ function Ensure-SecurityGroupAssignment {
         appRoleId = $zeroGuid
     } | ConvertTo-Json
 
-    Assert-ManagedIngress
+    Assert-ManagedWriteTarget
     try {
         Invoke-AzRestJson -Method POST -Url "$graphApiBaseUrl/v1.0/servicePrincipals/$ServicePrincipalObjectId/appRoleAssignments" -Body $assignmentBody | Out-Null
     }
@@ -385,7 +385,10 @@ if ($resolvedSkipAuthSetup) {
 }
 else {
     . (Join-Path $PSScriptRoot 'ManagedHostedAuth.ps1')
-    $resolvedSecurityGroup = Resolve-ManagedAudience -Group $resolvedSecurityGroup
+    . (Join-Path $PSScriptRoot 'HostedAudience.ps1')
+    $hasAzd = $null -ne (Get-Command -Name azd -ErrorAction SilentlyContinue)
+    $selection = Get-AzdEnvironmentValues -Refresh -RequireSuccessfulRead:$hasAzd
+    $resolvedSecurityGroup = Resolve-ManagedAudience -Selection $selection -Group $resolvedSecurityGroup
     $currentAuthState = Get-ManagedAuthBinding
 }
 
@@ -440,6 +443,9 @@ if ($null -ne $existingApplication) {
     $result.AppRegistrationClientId = $existingApplication.appId
 }
 if ($null -ne $ExpectedAuthPlan) {
+    if ($ExpectedAuthPlan.PolicyDigest -cne $currentAuthState.PolicyDigest) {
+        throw 'Managed hosted auth policy changed after publisher preflight.'
+    }
     foreach ($field in 'ContainerAppUrl','AppRegistrationDisplayName','AppRegistrationClientId','AuthAccessScope','SecurityGroupId') {
         if (-not [string]::Equals($ExpectedAuthPlan.$field, $result.$field, [StringComparison]::Ordinal)) {
             throw 'Managed hosted auth selection changed after publisher preflight.'
@@ -447,8 +453,9 @@ if ($null -ne $ExpectedAuthPlan) {
     }
 }
 
-Assert-ManagedIngress
+Assert-ManagedWriteTarget
 if ($PlanOnly) {
+    $result | Add-Member -NotePropertyName PolicyDigest -NotePropertyValue $currentAuthState.PolicyDigest
     $result
     return
 }
@@ -499,11 +506,7 @@ $authConfigPayload = @{
     }
 } | ConvertTo-Json -Depth 10
 
-$beforePut = Get-ManagedAuthBinding
-if ($beforePut.ClientId -ne $currentAuthState.ClientId -or $beforePut.Enabled -ne $currentAuthState.Enabled) {
-    throw 'Hosted auth changed before apply. Review current configuration.'
-}
-Assert-ManagedIngress
+Assert-ManagedWriteTarget
 Invoke-AzRestJson -Method PUT -Url $authConfigUrl -Body $authConfigPayload | Out-Null
 
 $verified = Get-VerifiedManagedAuthState -ClientId $application.appId -ApplicationId $application.id `

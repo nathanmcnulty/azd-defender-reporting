@@ -333,12 +333,33 @@ set `HOSTED_AUTH_ALLOW_TENANT_WIDE=true`. Missing and conflicting selections
 stop publication. The publisher never disables an assignment requirement.
 Keep target and viewer identifiers private.
 
+The manual and scheduled live-smoke runs use the same selection. Set the
+private `HOSTED_AUTH_SECURITY_GROUP` Actions secret to the approved group
+(prefer its object ID), or set the `HOSTED_AUTH_ALLOW_TENANT_WIDE` Actions
+variable to `true` with explicit approval and leave the group unset. Both
+steps receive the selection through their environment. The first checks it
+before Azure login. Neither selection is written into the workflow or azd
+defaults. The viewer group is resolved against Entra only during publication.
+
+`Deploy.ps1` checks the raw hosted selection before provisioning, even when
+smoke or publication is skipped. It rechecks the effective selection before
+publication. Direct azd preprovision and predeploy hooks validate before
+persisting defaults. Existing-surface smoke alone, external auth and
+non-hosted deployments do not require a managed audience.
+
 The managed publisher checks the target and selection before template or
 Graph writes. Reusing an app requires the exact callback, single-tenant sign-in
 and agreement with any existing hosted client ID. Existing restricted
 inventories must be readable before modifying the registration. A newly
 created enterprise app gets its first inventory check once its ID exists,
-before consent or assignment changes. Ingress is checked again before writes.
+before consent or assignment changes. Before each dependent Graph or auth
+configuration write, the publisher checks ingress and compares all current
+auth configuration properties with the initial snapshot, including the
+distinction between a missing and a disabled configuration. Key order and
+unrelated resource metadata do not affect the comparison. A changed policy
+stops the next write even if the client and enabled flag are unchanged.
+The read and write are separate operations. A concurrent change after the
+final read can still race the write.
 
 The [Container Apps 2024-03-01 schema](https://learn.microsoft.com/en-us/azure/templates/microsoft.app/2024-03-01/containerapps/authconfigs#globalvalidation)
 uses `unauthenticatedClientAction`. It does not define `requireAuthentication`.

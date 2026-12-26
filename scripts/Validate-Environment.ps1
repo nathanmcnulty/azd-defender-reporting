@@ -17,7 +17,15 @@ $repoRoot = Split-Path -Path $scriptRoot -Parent
 . (Join-Path $scriptRoot 'Common-AzurePublish.ps1')
 
 # Persistent defaults depend on a fresh, valid snapshot of the selected environment.
-if ($ApplyDefaults -and $PersistAzdEnv) {
+if ($CommandName -in 'preprovision', 'predeploy') {
+    # Check the same snapshot before persisting any defaults or discovering an identity.
+    . (Join-Path $scriptRoot 'HostedAudience.ps1')
+    $selection = Get-AzdEnvironmentValues -RequireSuccessfulRead
+    $intent = & (Join-Path $scriptRoot 'Get-DeploymentMode.ps1') -SelectedEnvironment $selection -ProvisioningInputs:($CommandName -eq 'preprovision')
+    if ($intent.RequiresHostedSurface -and (Test-ManagedHostedMode -Selection $selection)) {
+        Resolve-ManagedAudience -Selection $selection | Out-Null
+    }
+} elseif ($ApplyDefaults -and $PersistAzdEnv) {
     Get-AzdEnvironmentValues -RequireSuccessfulRead | Out-Null
 }
 

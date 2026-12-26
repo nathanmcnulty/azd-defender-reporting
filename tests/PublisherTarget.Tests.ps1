@@ -10,7 +10,7 @@ BeforeAll {
     $script:tenant = '22222222-2222-4222-8222-222222222222'
     $script:target = @{ SubscriptionId = $subscription; TenantId = $tenant }
     $script:saved = @{}
-    foreach ($name in @('ASTRA_AZD_FIXTURE','HOSTED_AUTH_ALLOW_TENANT_WIDE','HOSTED_AUTH_SECURITY_GROUP','HOSTED_AUTH_APP_DISPLAY_NAME','SKIP_HOSTED_AUTH_SETUP','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOURCE_GROUP','COMPUTE_KIND','WEB_KIND','DASHBOARD_PACKAGE_MODE','computeKindResolved','webKindResolved','dashboardPackageModeResolved','CI','DEFENDER_REPORTING_PATH','DEFENDER_REPORTING_REPO','DEFENDER_REPORTING_REF')) {
+    foreach ($name in @('ASTRA_AZD_FIXTURE','DEPLOYER_PRINCIPAL_ID','HOSTED_AUTH_ALLOW_TENANT_WIDE','HOSTED_AUTH_SECURITY_GROUP','HOSTED_AUTH_APP_DISPLAY_NAME','SKIP_HOSTED_AUTH_SETUP','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOURCE_GROUP','COMPUTE_KIND','WEB_KIND','DASHBOARD_PACKAGE_MODE','computeKindResolved','webKindResolved','dashboardPackageModeResolved','CI','DEFENDER_REPORTING_PATH','DEFENDER_REPORTING_REPO','DEFENDER_REPORTING_REF')) {
         $script:saved[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $null)
     }
@@ -59,6 +59,14 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
     $deployMatch = [regex]::Match($workflow, '(?m)^      - name: Deploy and smoke test\r?\n        shell: pwsh\r?\n        run: (?<command>[^\r\n]+)')
     if (-not $deployMatch.Success) { throw 'Could not locate the live smoke deployment step.' }
     $script:smokeDeployCommand = $deployMatch.Groups['command'].Value
+    $command=$smokeDeployCommand.Replace('.\scripts\Deploy.ps1', ('& "' + (Join-Path $root 'scripts/Deploy.ps1') + '"')).
+        Replace('$env:AZURE_SUBSCRIPTION_ID', "'$subscription'").Replace('$env:AZURE_TENANT_ID', "'$tenant'").
+        Replace('$env:AZURE_RESOURCE_GROUP', "'rg'")
+    $script:workflowDeploy=[scriptblock]::Create($command)
+    $check=[regex]::Match($workflow, '(?ms)^      - name: Validate managed viewer selection\r?\n.*?^        run: \|\r?\n(?<body>.*?)^      - uses: azure/login@')
+    if (-not $check.Success) { throw 'Expected viewer selection before login.' }
+    $script:workflowAudience=[scriptblock]::Create($check.Groups['body'].Value)
+    $script:workflowText=$workflow
     function global:az {
         $a = @($args); $global:LASTEXITCODE = 0
         if ($global:pub.NativeAzFailure -and ($a -join ' ').StartsWith($global:pub.NativeAzFailure)) {
@@ -225,7 +233,10 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
                     if ($auth.MoveHost) { $global:pub.Fqdn = 'ca.changed.westus.azurecontainerapps.io' }
                     @{ accepted = $true }
                 }
-                elseif (-not $auth.Applied -and $auth.PreConfig) { $auth.PreConfig }
+                elseif (-not $auth.Applied -and $auth.Drift -and $global:pub.Writes.Count -ge $auth.ChangeAfter -and $auth.ReadInitial) {
+                    $auth.Drift
+                }
+                elseif (-not $auth.Applied -and $auth.PreConfig) { $auth.ReadInitial=$true; $auth.PreConfig }
                 elseif (-not $auth.Applied) { @{id=$auth.ConfigId;properties=@{platform=@{enabled=$false};identityProviders=$null}} }
                 elseif ($auth.FailRead) { return @{StatusCode=403;Content='private-fixture-response'} }
                 else { $auth.Config }
@@ -292,6 +303,7 @@ BeforeEach {
     }
     $global:pub.Auth = @{
         Url="https://management.azure.com$($armId)?api-version=2024-03-01"
+        Drift=$null; ChangeAfter=0; ReadInitial=$false
         PreConfig=$null; ConfigId=$armId; ExistingSp=$null; MoveDuringGraph=-1
         MoveHost=$false; FailRead=$false; Partial=$false; Applied=$false; AppId=$appId; ClientId=$client; SpId=$spId
         Config=@{id=$armId;properties=@{
@@ -314,6 +326,8 @@ BeforeEach {
 
     Remove-Item "$azdFixture/calls", "$azdFixture/failure", "$azdFixture/stderr", "$azdFixture/after-provision" -ErrorAction SilentlyContinue
     Set-Content "$azdFixture/values" -Value '{}'
+    $env:DEPLOYER_PRINCIPAL_ID = $null
+    $env:HOSTED_AUTH_SECURITY_GROUP = $null
     $env:HOSTED_AUTH_ALLOW_TENANT_WIDE = $null
     $env:SKIP_HOSTED_AUTH_SETUP = $null
     $env:AZURE_RESOURCE_GROUP = $null
@@ -637,6 +651,82 @@ AfterAll {
             $params = $target + @{ResourceGroupName='rg';ContainerAppName='ca';WarningAction='SilentlyContinue'}
             $entry = "$root/scripts/Set-HostedSurfaceAuth.ps1"
         }
+        It 'refuses <Fault> drift before the first dependent Graph write' -ForEach @(
+            @{Fault='Action'}, @{Fault='Exclusions'}, @{Fault='Provider'}, @{Fault='Issuer'}, @{Fault='Audience'},
+            @{Fault='DisabledProvider'}, @{Fault='PolicyAdded'}, @{Fault='PathType'}, @{Fault='HttpSettings'}
+        ) {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.PreConfig=$auth.Config
+            $auth.Apps.value=@($auth.App)
+            $auth.ExistingSp=$auth.PreSp
+            $auth.ChangeAfter=0
+            $auth.Drift=$auth.Config | ConvertTo-Json -Depth 12 | ConvertFrom-Json -AsHashtable
+            $properties=$auth.Drift.properties
+            $aad=$properties.identityProviders.azureActiveDirectory
+            switch ($Fault) {
+                Action { $properties.globalValidation.unauthenticatedClientAction='Return401' }
+                Exclusions { $properties.globalValidation.excludedPaths=@('/private-fixture') }
+                Provider { $properties.globalValidation.redirectToProvider='other' }
+                Issuer { $aad.registration.openIdIssuer='https://other.invalid' }
+                Audience { $aad.validation.allowedAudiences+= $auth.SpId }
+                DisabledProvider { $aad.enabled=$false }
+                PolicyAdded { $properties.identityProviders.google=@{enabled=$true} }
+                PathType { $auth.PreConfig.properties.globalValidation.excludedPaths=@(); $properties.globalValidation.excludedPaths=$null }
+                HttpSettings { $properties.httpSettings=@{requireHttps=$false} }
+            }
+            { & $entry @params } | Should -Throw '*auth policy changed*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'binds the full policy across planning and apply before any writes' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.PreConfig=$auth.Config
+            $auth.Apps.value=@($auth.App)
+            $auth.ExistingSp=$auth.PreSp
+            $plan=& $entry @params -PlanOnly
+            $auth.PreConfig.properties.globalValidation.unauthenticatedClientAction='Return401'
+            { & $entry @params -ExpectedAuthPlan $plan } | Should -Throw '*auth policy changed after publisher preflight*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'stops same-client action drift after <Count> Graph writes without a PUT' -ForEach @(
+            @{Count=1}, @{Count=2}
+        ) {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.PreConfig=$auth.Config
+            $auth.Apps.value=@($auth.App)
+            $auth.ExistingSp=$auth.PreSp
+            $auth.ChangeAfter=$Count
+            $auth.Drift=$auth.Config | ConvertTo-Json -Depth 12 | ConvertFrom-Json -AsHashtable
+            $auth.Drift.properties.globalValidation.unauthenticatedClientAction='Return401'
+            { & $entry @params } | Should -Throw '*auth policy changed*'
+            $global:pub.Writes.Count | Should -Be $Count
+            $auth.Applied | Should -BeFalse
+        }
+        It 'allows stable policy with reordered fields and unrelated resource metadata' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.PreConfig=$auth.Config
+            $auth.Apps.value=@($auth.App)
+            $auth.ExistingSp=$auth.PreSp
+            $auth.ChangeAfter=0
+            $properties=$auth.Config.properties
+            $auth.Drift=@{id=$auth.ConfigId;systemData=@{modified='later'};properties=[ordered]@{
+                identityProviders=$properties.identityProviders
+                globalValidation=$properties.globalValidation
+                platform=$properties.platform
+            }}
+            (& $entry @params).CurrentAuthEnabled | Should -BeTrue
+        }
+        It 'rejects <Change> in the publisher handoff before uploading templates' -ForEach @(
+            @{Change='audience'},@{Change='auth management'},@{Change='mode'}
+        ) {
+            $env:WEB_KIND='containerapp'
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $policy=[pscustomobject]@{ Mode='functionapp/containerapp/hosted'; Managed=$true; Audience=$auth.Group.id }
+            if ($Change -eq 'auth management') { $env:SKIP_HOSTED_AUTH_SETUP='true' }
+            if ($Change -eq 'mode') { $env:WEB_KIND='none' }
+            { & "$root/scripts/Publish-Deployment.ps1" @params -ExpectedDeploymentPolicy $policy } |
+                Should -Throw '*changed before publication*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
         It 'refuses an omitted audience before any publisher write in <Publisher>' -ForEach @(
             @{Publisher='Set-HostedSurfaceAuth'}, @{Publisher='Publish-HostedSurface'}, @{Publisher='Publish-Deployment'}
         ) {
@@ -734,7 +824,7 @@ AfterAll {
             $result.AuthAccessScope | Should -Be 'TenantWide'
             $auth.PagesRead | Should -Be 0
             $calls = @($global:pub.Requests | Where-Object Uri -EQ $auth.Url)
-            ($calls.Method -join ',') | Should -Be 'GET,GET,PUT,GET'
+            ($calls.Method -join ',') | Should -Be 'GET,GET,GET,GET,GET,PUT,GET'
             $payload = (($calls | Where-Object Method -EQ 'PUT').Body | ConvertFrom-Json).properties
             $payload.globalValidation.PSObject.Properties.Name | Should -Not -Contain 'requireAuthentication'
             $payload.globalValidation.unauthenticatedClientAction | Should -BeExactly 'RedirectToLoginPage'
@@ -1476,6 +1566,7 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
         Context 'Deploy smoke preflight' -Tag DeploySmokePreflight {
             BeforeEach {
                 $global:pub.UseNativeAzd = $true
+                $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
                 $global:pub.PublishCalls = 0
                 $global:pub.ValidationCalls = 0
                 Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant", 'AZURE_RESOURCE_GROUP=rg')
@@ -1493,6 +1584,122 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                 }
             }
 
+            It 'wires both audience inputs to the workflow check and deployment with no fallback' {
+                foreach ($step in 'Validate managed viewer selection','Deploy and smoke test') {
+                    $body=[regex]::Match($workflowText, "(?ms)^      - name: $step.*?(?=^      - |\z)").Value
+                    $body | Should -Match ([regex]::Escape('HOSTED_AUTH_SECURITY_GROUP: ${{ secrets.HOSTED_AUTH_SECURITY_GROUP }}'))
+                    $body | Should -Match ([regex]::Escape('HOSTED_AUTH_ALLOW_TENANT_WIDE: ${{ vars.HOSTED_AUTH_ALLOW_TENANT_WIDE }}'))
+                }
+                $env:HOSTED_AUTH_ALLOW_TENANT_WIDE=$null
+                Push-Location $root
+                try { { & $workflowAudience } | Should -Throw '*Select a managed viewer group*' } finally { Pop-Location }
+                $global:pub.Writes.Count | Should -Be 0
+            }
+            It 'stops <Case> before provision, publish or any writes' -ForEach @(
+                @{Case='workflow default'}, @{Case='plain'}, @{Case='provision only'}, @{Case='skip provision'},
+                @{Case='stale output'}, @{Case='conflict'}, @{Case='invalid approval'}, @{Case='automation'}
+            ) {
+                Set-Alias azd $nativeAzd
+                $env:HOSTED_AUTH_ALLOW_TENANT_WIDE=$null
+                $env:WEB_KIND=$null
+                $flags=@{ResourceGroupName='rg'}
+                $failure='*Select a managed viewer group*'
+                switch ($Case) {
+                    'provision only' { $flags.SkipPublish=$true }
+                    'skip provision' { $flags.SkipProvision=$true }
+                    'stale output' { Add-Content "$azdFixture/values" 'webKindResolved=none' }
+                    'automation' { $env:COMPUTE_KIND='automation'; $env:DASHBOARD_PACKAGE_MODE='dual' }
+                    'conflict' {
+                        $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+                        Add-Content "$azdFixture/values" 'HOSTED_AUTH_SECURITY_GROUP=Fixture Viewers'
+                        $failure='*Ambiguous managed viewer policy*'
+                    }
+                    'invalid approval' {
+                        $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='yes'
+                        $failure='*Ambiguous managed viewer policy*'
+                    }
+                }
+                if ($Case -eq 'workflow default') {
+                    { & $workflowDeploy } | Should -Throw $failure
+                } else {
+                    { & "$root/scripts/Deploy.ps1" @target @flags } | Should -Throw $failure
+                }
+                @(Get-Content "$azdFixture/calls" | Where-Object { $_ -notlike 'env get-values*' }).Count | Should -Be 0
+                $global:pub.PublishCalls | Should -Be 0
+                $global:pub.Probe.Calls.Count | Should -Be 0
+                $global:pub.Writes.Count | Should -Be 0
+            }
+            It 'checks managed audience before <Hook> persists defaults' -ForEach @(
+                @{Hook='preprovision'}, @{Hook='predeploy'}
+            ) {
+                $env:HOSTED_AUTH_ALLOW_TENANT_WIDE=$null
+                if ($Hook -eq 'preprovision') { Add-Content "$azdFixture/values" 'webKindResolved=none' }
+                { & "$root/scripts/Validate-Environment.ps1" -ApplyDefaults -PersistAzdEnv -CommandName $Hook } |
+                    Should -Throw '*Select a managed viewer group*'
+                @(Get-Content "$azdFixture/calls" | Where-Object { $_ -notlike 'env get-values*' }).Count | Should -Be 0
+                $global:pub.Writes.Count | Should -Be 0
+                $global:pub.Cli.Count | Should -Be 0
+            }
+            It 'allows a hosted <Hook> with <Choice> and no other audience input' -ForEach @(
+                @{Hook='preprovision';Choice='group'}, @{Hook='preprovision';Choice='external'},
+                @{Hook='predeploy';Choice='tenant'}, @{Hook='predeploy';Choice='external'}
+            ) {
+                $env:HOSTED_AUTH_ALLOW_TENANT_WIDE=$null
+                $choiceSetting = switch ($Choice) {
+                    group { 'HOSTED_AUTH_SECURITY_GROUP=Fixture Viewers' }
+                    external { 'SKIP_HOSTED_AUTH_SETUP=true' }
+                    tenant { 'HOSTED_AUTH_ALLOW_TENANT_WIDE=true' }
+                }
+                Add-Content "$azdFixture/values" @($choiceSetting, "DEPLOYER_PRINCIPAL_ID=$subscription")
+                $result=& "$root/scripts/Validate-Environment.ps1" -CommandName $Hook | Select-Object -Last 1
+                $result.SkipHostedAuthSetup | Should -Be ($Choice -eq 'external')
+                $global:pub.Writes.Count | Should -Be 0
+            }
+            It 'stops an audience change at <Stage> without the next action' -ForEach @(
+                @{Stage='provision'}, @{Stage='publish'}
+            ) {
+                Set-Alias azd $nativeAzd
+                $env:HOSTED_AUTH_ALLOW_TENANT_WIDE=$null
+                $scope=Get-Content "$azdFixture/values"
+                Add-Content "$azdFixture/values" 'HOSTED_AUTH_SECURITY_GROUP=Fixture Viewers'
+                Set-Content "$azdFixture/after-provision" ($scope + 'HOSTED_AUTH_ALLOW_TENANT_WIDE=true')
+                if ($Stage -eq 'provision') {
+                    Add-Content "$root/scripts/Validate-Repository.ps1" 'Copy-Item "$env:ASTRA_AZD_FIXTURE/after-provision" "$env:ASTRA_AZD_FIXTURE/values" -Force'
+                }
+                { & "$root/scripts/Deploy.ps1" @target -ResourceGroupName rg } | Should -Throw '*policy changed*'
+                @(Get-Content "$azdFixture/calls" | Where-Object { $_ -eq 'provision' }).Count | Should -Be ([int]($Stage -eq 'publish'))
+                $global:pub.PublishCalls | Should -Be 0
+                $global:pub.Writes.Count | Should -Be 0
+            }
+            It 'runs the actual workflow command through managed <Scope> publication' -ForEach @(
+                @{Scope='TenantWide'}, @{Scope='SecurityGroupRestricted'}
+            ) {
+                Set-Alias azd $nativeAzd
+                $env:WEB_KIND=$null
+                if ($Scope -eq 'SecurityGroupRestricted') {
+                    $env:HOSTED_AUTH_ALLOW_TENANT_WIDE=$null
+                    $env:HOSTED_AUTH_SECURITY_GROUP=$global:pub.Auth.Group.id
+                    $global:pub.Auth.Sp.appRoleAssignmentRequired=$true
+                }
+                $global:pub.Probe.Header=''
+                $global:pub.Probe.Status=401
+                Copy-Item "$root/scripts/Publish-Deployment.preflight" "$root/scripts/Publish-Deployment.ps1" -Force
+                $publisher="$root/scripts/Publish-HostedSurface.ps1"
+                $original=Get-Content $publisher -Raw
+                $send='$response = $client.Send($request)'
+                $original.Split($send).Count | Should -Be 2
+                try {
+                    Set-Content $publisher $original.Replace($send,'$response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]::Unauthorized)') -NoNewline
+                    Push-Location $root
+                    try { & $workflowAudience | Should -BeNullOrEmpty } finally { Pop-Location }
+                    $outputs=@(& $workflowDeploy)
+                    $published=$outputs | Where-Object { $_.PSObject.Properties['HostedSurfacePublish'] }
+                    $published.HostedSurfacePublish.HostedAuthAccessScope | Should -BeExactly $Scope
+                    $global:pub.Auth.Applied | Should -BeTrue
+                    $global:pub.Probe.Calls.Count | Should -Be 1
+                    @(Get-Content "$azdFixture/calls" | Where-Object { $_ -eq 'provision' }).Count | Should -Be 1
+                } finally { Set-Content $publisher $original -NoNewline }
+            }
             It 'rejects managed denial plus bearer before any action for <Kind> <Mode> skipProvision=<Skip>' -ForEach @(
                 @{ Kind='functionapp'; Mode='auto'; Skip=$false; Auth='false' }
                 @{ Kind='automation'; Mode='auto'; Skip=$false; Auth=$null }
@@ -1645,6 +1852,7 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
                 @{ Case='externally managed viewer'; Managed=$true; External=$true; Viewer=$true }
             ) {
                 Set-Alias azd $nativeAzd
+                if ($External) { $env:HOSTED_AUTH_ALLOW_TENANT_WIDE=$null }
                 $env:SKIP_HOSTED_AUTH_SETUP = [string]$External
                 $flags = @{ RequireManagedHostedAuth=$Managed }
                 if ($Viewer) {
