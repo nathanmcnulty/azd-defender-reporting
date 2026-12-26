@@ -1092,6 +1092,74 @@ if ($probe.Location) { $response.Headers.Location = [uri]$probe.Location }
             $script:options = @{ ResourceGroupName='rg'; StorageAccountName='reportstore'; ContainerAppName='ca'; MaxAttempts=1; DelaySeconds=0 }
         }
 
+        Context 'Deploy smoke preflight' -Tag DeploySmokePreflight {
+            BeforeEach {
+                $global:pub.UseNativeAzd = $true
+                $global:pub.PublishCalls = 0
+                $global:pub.ValidationCalls = 0
+                Set-Content "$azdFixture/values" @("AZURE_SUBSCRIPTION_ID=$subscription", "AZURE_TENANT_ID=$tenant", 'AZURE_RESOURCE_GROUP=rg')
+                foreach ($name in 'Validate-Repository','Publish-Deployment','Test-LiveDeployment') {
+                    Copy-Item "$root/scripts/$name.ps1" "$root/scripts/$name.preflight" -Force
+                }
+                # Leave all Deploy stages enabled. Record entry into validation and publication.
+                Set-Content "$root/scripts/Validate-Repository.ps1" '$global:pub.ValidationCalls++'
+                Set-Content "$root/scripts/Publish-Deployment.ps1" '$global:pub.PublishCalls++'
+                Copy-Item $smoke "$root/scripts/Test-LiveDeployment.ps1" -Force
+            }
+            AfterEach {
+                foreach ($name in 'Validate-Repository','Publish-Deployment','Test-LiveDeployment') {
+                    Move-Item "$root/scripts/$name.preflight" "$root/scripts/$name.ps1" -Force
+                }
+            }
+
+            It 'rejects managed denial plus bearer before any action for <Kind> <Mode> skipProvision=<Skip>' -ForEach @(
+                @{ Kind='functionapp'; Mode='auto'; Skip=$false; Auth='false' }
+                @{ Kind='automation'; Mode='auto'; Skip=$false; Auth=$null }
+                @{ Kind='automation'; Mode='dual'; Skip=$true; Auth='off' }
+                @{ Kind='functionapp'; Mode='selfcontained'; Skip=$true; Auth='false' }
+            ) {
+                Set-Alias azd $nativeAzd
+                $env:COMPUTE_KIND = $Kind
+                $env:DASHBOARD_PACKAGE_MODE = $Mode
+                $env:SKIP_HOSTED_AUTH_SETUP = $Auth
+                $viewer = @{ AccessToken='synthetic-marker' }
+                if ($Mode -ne 'selfcontained') { $viewer.ExpectedHostedReportSha256 = $expected[$Kind].ReportSha256 }
+                { & "$root/scripts/Deploy.ps1" @target @viewer -ResourceGroupName rg -RunSmokeTest -RequireManagedHostedAuth -SkipProvision:$Skip } |
+                    Should -Throw '*Anonymous denial cannot be tested with a bearer*'
+                @(Get-Content "$azdFixture/calls" -ErrorAction SilentlyContinue | Where-Object { $_ -notlike 'env get-values*' }).Count | Should -Be 0
+                $global:pub.ValidationCalls | Should -Be 0
+                $global:pub.PublishCalls | Should -Be 0
+                $global:pub.Cli.Count | Should -Be 0
+                $global:pub.BlobReads | Should -Be 0
+                $global:pub.Probe.Calls.Count | Should -Be 0
+                $global:pub.Writes.Count | Should -Be 0
+            }
+
+            It 'preserves <Case> through normal Deploy' -ForEach @(
+                @{ Case='managed anonymous'; Managed=$true; External=$false; Viewer=$false }
+                @{ Case='separate viewer'; Managed=$false; External=$false; Viewer=$true }
+                @{ Case='externally managed viewer'; Managed=$true; External=$true; Viewer=$true }
+            ) {
+                Set-Alias azd $nativeAzd
+                $env:SKIP_HOSTED_AUTH_SETUP = [string]$External
+                $flags = @{ RequireManagedHostedAuth=$Managed }
+                if ($Viewer) {
+                    $flags.AccessToken = 'synthetic-marker'
+                    $flags.ExpectedHostedReportSha256 = $expected.functionapp.ReportSha256
+                } else {
+                    $global:pub.Probe.Header = ''
+                    $global:pub.Probe.Status = 401
+                }
+                $result = & "$root/scripts/Deploy.ps1" @target @flags -ResourceGroupName rg -RunSmokeTest
+                @(Get-Content "$azdFixture/calls" | Where-Object { $_ -eq 'provision' }).Count | Should -Be 1
+                $global:pub.ValidationCalls | Should -Be 1
+                $global:pub.PublishCalls | Should -Be 1
+                $result.HostedObservation.ReportVerified | Should -Be $Viewer
+                $result.AnonymousAccessDenied | Should -Be (-not $Viewer)
+                $result.HostedObservation.Reason | Should -BeExactly $(if ($Viewer) { 'ReportMatched' } else { 'AnonymousDenied' })
+            }
+        }
+
         It 'rejects missing approval before deployment' {
             { & "$root/scripts/Deploy.ps1" @target -RunSmokeTest -AccessToken synthetic-marker } |
                 Should -Throw '*independently approved*'

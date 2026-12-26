@@ -38,11 +38,21 @@ if ($ManualOnly) {
     }
 }
 
-# Fail before provisioning if the requested bearer smoke cannot verify its output.
-if ($RunSmokeTest -and -not $PlanOnly -and ($ExpectedHostedReportSha256 -or -not [string]::IsNullOrWhiteSpace($AccessToken))) {
+# Resolve the smoke policy once, before any provisioning or publication.
+$requireDenial = $false
+if ($RunSmokeTest -and -not $PlanOnly) {
+    $hasBearer = -not [string]::IsNullOrWhiteSpace($AccessToken)
     $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
+    if ($RequireManagedHostedAuth -and $mode.RequiresHostedSurface) {
+        $skipAuthSetup = Resolve-BooleanString -Value (Get-EnvironmentValue -Name 'SKIP_HOSTED_AUTH_SETUP') -Default $false
+        $requireDenial = -not $skipAuthSetup
+        if ($requireDenial -and $hasBearer) {
+            throw 'Anonymous denial cannot be tested with a bearer. Run viewer verification separately.'
+        }
+    }
     if ($mode.RequiresHostedSurface -and $mode.EffectivePackageMode -in @('hosted','dual')) {
-        if ([string]::IsNullOrWhiteSpace($AccessToken) -or $ExpectedHostedReportSha256 -notmatch '\A[0-9a-f]{64}\z') {
+        if (($hasBearer -or $ExpectedHostedReportSha256) -and
+            (-not $hasBearer -or $ExpectedHostedReportSha256 -notmatch '\A[0-9a-f]{64}\z')) {
             throw 'Hosted viewer smoke requires a bearer and an independently approved hosted report SHA-256.'
         }
     } elseif ($ExpectedHostedReportSha256) {
@@ -108,14 +118,6 @@ if (-not $SkipPublish) {
 if ($RunSmokeTest) {
     if ([string]::IsNullOrWhiteSpace($resolvedResourceGroupName)) {
         throw 'ResourceGroupName is required for live smoke testing.'
-    }
-    $requireDenial = $false
-    if ($RequireManagedHostedAuth) {
-        $mode = & (Join-Path $PSScriptRoot 'Get-DeploymentMode.ps1')
-        if ($mode.RequiresHostedSurface) {
-            $skipAuthSetup = Resolve-BooleanString -Value (Get-EnvironmentValue -Name 'SKIP_HOSTED_AUTH_SETUP') -Default $false
-            $requireDenial = -not $skipAuthSetup
-        }
     }
     $expectation = @{}
     if ($ExpectedHostedReportSha256) { $expectation.ExpectedHostedReportSha256 = $ExpectedHostedReportSha256 }

@@ -91,7 +91,10 @@ or why the service refused a request. Never send a credential for another servic
 Status checks read no bodies and prove nothing about the assets. Only an allowed
 viewer can record `ReportVerified`. With a bearer, the hosted and dual modes
 default to the allowed case. `Deploy.ps1` accepts the same expected hash for that
-case. Managed anonymous enforcement still requires a separate run without a bearer.
+case. For wrapper-managed hosted auth, the deployment preflight rejects a bearer
+combined with `-RunSmokeTest -RequireManagedHostedAuth` before provisioning or
+publication. Run the managed anonymous smoke without a bearer and verify the
+viewer separately. Existing externally managed auth choices remain in effect.
 
 ### Expected hosted report
 
