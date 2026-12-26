@@ -10,7 +10,7 @@ BeforeAll {
     $script:tenant = '22222222-2222-4222-8222-222222222222'
     $script:target = @{ SubscriptionId = $subscription; TenantId = $tenant }
     $script:saved = @{}
-    foreach ($name in @('ASTRA_AZD_FIXTURE','HOSTED_AUTH_SECURITY_GROUP','HOSTED_AUTH_APP_DISPLAY_NAME','SKIP_HOSTED_AUTH_SETUP','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOURCE_GROUP','COMPUTE_KIND','WEB_KIND','DASHBOARD_PACKAGE_MODE','computeKindResolved','webKindResolved','dashboardPackageModeResolved','CI','DEFENDER_REPORTING_PATH','DEFENDER_REPORTING_REPO','DEFENDER_REPORTING_REF')) {
+    foreach ($name in @('ASTRA_AZD_FIXTURE','HOSTED_AUTH_ALLOW_TENANT_WIDE','HOSTED_AUTH_SECURITY_GROUP','HOSTED_AUTH_APP_DISPLAY_NAME','SKIP_HOSTED_AUTH_SETUP','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOURCE_GROUP','COMPUTE_KIND','WEB_KIND','DASHBOARD_PACKAGE_MODE','computeKindResolved','webKindResolved','dashboardPackageModeResolved','CI','DEFENDER_REPORTING_PATH','DEFENDER_REPORTING_REPO','DEFENDER_REPORTING_REF')) {
         $script:saved[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $null)
     }
@@ -216,13 +216,17 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
         if ($Uri -match '/authConfigs/' -or $Uri.StartsWith('https://graph.microsoft.com/')) {
             if ($MaximumRedirection -ne 0 -or $Headers.Authorization -ne 'Bearer fixture-not-a-credential') { throw 'Unsafe auth dispatch.' }
             $graph = 'https://graph.microsoft.com/v1.0'
+            if ($Uri.StartsWith($graph) -and $auth.MoveDuringGraph -eq $global:pub.Writes.Count) {
+                $global:pub.Fqdn = 'ca.changed.westus.azurecontainerapps.io'
+            }
             $value = if ($Uri -eq $auth.Url) {
                 if ($Method -eq 'PUT') {
                     $auth.Applied = $true
                     if ($auth.MoveHost) { $global:pub.Fqdn = 'ca.changed.westus.azurecontainerapps.io' }
                     @{ accepted = $true }
                 }
-                elseif (-not $auth.Applied) { @{properties=@{platform=@{enabled=$false};identityProviders=$null}} }
+                elseif (-not $auth.Applied -and $auth.PreConfig) { $auth.PreConfig }
+                elseif (-not $auth.Applied) { @{id=$auth.ConfigId;properties=@{platform=@{enabled=$false};identityProviders=$null}} }
                 elseif ($auth.FailRead) { return @{StatusCode=403;Content='private-fixture-response'} }
                 else { $auth.Config }
             }
@@ -234,9 +238,12 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
                 if ($auth.Applied) { $auth.App } else { $auth.Updated }
             }
             elseif ($Uri -match '/servicePrincipals\?' -and $Uri -match '00000003') { @{value=@(@{id='graph-sp'})} }
+            elseif ($Uri -match '/servicePrincipals\?' -and $auth.ExistingSp) { @{value=@($auth.ExistingSp)} }
             elseif ($Uri -match '/servicePrincipals\?|/oauth2PermissionGrants\?') { @{value=@()} }
             elseif ($Uri -eq "$graph/servicePrincipals") { @{id=$auth.SpId;appId=$auth.ClientId} }
-            elseif ($Uri.StartsWith("$graph/servicePrincipals/$($auth.SpId)?")) { $auth.Sp }
+            elseif ($Uri.StartsWith("$graph/servicePrincipals/$($auth.SpId)?")) {
+                if ($auth.Applied) { $auth.Sp } else { $auth.PreSp }
+            }
             elseif ($Uri.StartsWith($auth.Collection + '?')) {
                 $auth.PagesRead++
                 $pages = if ($auth.Applied) { $auth.After } else { $auth.Before }
@@ -285,10 +292,11 @@ BeforeEach {
     }
     $global:pub.Auth = @{
         Url="https://management.azure.com$($armId)?api-version=2024-03-01"
+        PreConfig=$null; ConfigId=$armId; ExistingSp=$null; MoveDuringGraph=-1
         MoveHost=$false; FailRead=$false; Partial=$false; Applied=$false; AppId=$appId; ClientId=$client; SpId=$spId
         Config=@{id=$armId;properties=@{
             platform=@{enabled=$true}
-            globalValidation=@{requireAuthentication=$true;unauthenticatedClientAction='RedirectToLoginPage';redirectToProvider='AzureActiveDirectory'}
+            globalValidation=@{unauthenticatedClientAction='RedirectToLoginPage';redirectToProvider='AzureActiveDirectory'}
             identityProviders=@{azureActiveDirectory=@{
                 enabled=$true
                 registration=@{clientId=$client;openIdIssuer="https://login.microsoftonline.com/$tenant/v2.0"}
@@ -297,6 +305,7 @@ BeforeEach {
         }}
         Apps=@{value=@()}; Updated=@{id=$appId;appId=$client}
         App=@{id=$appId;appId=$client;signInAudience='AzureADMyOrg';web=@{redirectUris=@("https://$($global:pub.Fqdn)/.auth/login/aad/callback")}}
+        PreSp=@{id=$spId;appId=$client;appRoleAssignmentRequired=$false}
         Sp=@{id=$spId;appId=$client;appRoleAssignmentRequired=$false}
         Group=@{id=$group;displayName='Fixture Viewers';securityEnabled=$true}
         Collection=$collection; Next=($collection + '?%24skiptoken=opaque%2Bpage%3D'); PagesRead=0
@@ -305,6 +314,7 @@ BeforeEach {
 
     Remove-Item "$azdFixture/calls", "$azdFixture/failure", "$azdFixture/stderr", "$azdFixture/after-provision" -ErrorAction SilentlyContinue
     Set-Content "$azdFixture/values" -Value '{}'
+    $env:HOSTED_AUTH_ALLOW_TENANT_WIDE = $null
     $env:SKIP_HOSTED_AUTH_SETUP = $null
     $env:AZURE_RESOURCE_GROUP = $null
     $env:COMPUTE_KIND='functionapp';$env:WEB_KIND='none';$env:DASHBOARD_PACKAGE_MODE='auto'
@@ -614,6 +624,7 @@ AfterAll {
         $global:pub.Writes.Count | Should -Be 1
     }
     It 'propagates explicit selectors through hosted orchestration and auth planning without uploads' {
+        $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
         $env:WEB_KIND='containerapp'
         $result=& "$root/scripts/Publish-Deployment.ps1" @target -ResourceGroupName rg -FunctionAppName fn -ContainerAppName ca -StorageAccountName reportstore -PlanOnly
         $result.HostedSurfacePlan.AuthManagementMode | Should -Be 'Managed'
@@ -626,18 +637,112 @@ AfterAll {
             $params = $target + @{ResourceGroupName='rg';ContainerAppName='ca';WarningAction='SilentlyContinue'}
             $entry = "$root/scripts/Set-HostedSurfaceAuth.ps1"
         }
+        It 'refuses an omitted audience before any publisher write in <Publisher>' -ForEach @(
+            @{Publisher='Set-HostedSurfaceAuth'}, @{Publisher='Publish-HostedSurface'}, @{Publisher='Publish-Deployment'}
+        ) {
+            $env:WEB_KIND='containerapp'
+            $auth.PreConfig = $auth.Config
+            $auth.ExistingSp = @{id=$auth.SpId;appId=$auth.ClientId;appRoleAssignmentRequired=$true}
+            $auth.Apps.value=@($auth.App)
+            { & "$root/scripts/$Publisher.ps1" @params } | Should -Throw '*Select a managed viewer group*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'does not implicitly migrate a restricted enterprise app with tenant-wide approval' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.PreConfig = $auth.Config
+            $auth.ExistingSp = @{id=$auth.SpId;appId=$auth.ClientId;appRoleAssignmentRequired=$true}
+            $auth.Apps.value=@($auth.App)
+            { & $entry @params } | Should -Throw '*widen*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'rejects a conflicting viewer policy before mutation' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            { & $entry @params -SecurityGroup $auth.Group.id } | Should -Throw '*Ambiguous*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'rejects a conflicting azd selection before mutation' {
+            $global:pub.UseNativeAzd=$true
+            Set-Content "$azdFixture/values" '{"HOSTED_AUTH_SECURITY_GROUP":"Fixture Viewers"}'
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            { & $entry @params } | Should -Throw '*Ambiguous*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'accepts explicit tenant-wide approval from azd' {
+            $global:pub.UseNativeAzd=$true
+            Set-Content "$azdFixture/values" '{"HOSTED_AUTH_ALLOW_TENANT_WIDE":"true"}'
+            $result = & $entry @params
+            $result.AuthAccessScope | Should -Be 'TenantWide'
+        }
+        It 'does not adopt a same-name app with <Fault>' -ForEach @(
+            @{Fault='NoCallback'},@{Fault='OtherTenantPolicy'},@{Fault='ActiveClientMismatch'},@{Fault='Duplicate'}
+        ) {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.Apps.value=@($auth.App)
+            switch ($Fault) {
+                NoCallback { $auth.App.web.redirectUris=@() }
+                OtherTenantPolicy { $auth.App.signInAudience='AzureADMultipleOrgs' }
+                ActiveClientMismatch { $auth.PreConfig=$auth.Config; $auth.App.appId=$auth.SpId }
+                Duplicate { $auth.Apps.value+= $auth.App }
+            }
+            { & $entry @params } | Should -Throw
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'preserves active external configuration without managed reads or writes' {
+            $auth.PreConfig=$auth.Config
+            $auth.PreConfig.properties.identityProviders.azureActiveDirectory.validation.allowedAudiences += $auth.SpId
+            $result=& $entry @params -SkipAuthSetup
+            $result.CurrentAuthEnabled | Should -BeTrue
+            $result.AuthManagementMode | Should -Be 'Skipped'
+            $result.AppRegistrationClientId | Should -Be $auth.ClientId
+            $global:pub.Writes.Count | Should -Be 0
+            @($global:pub.Requests | Where-Object Uri -Match 'graph.microsoft.com').Count | Should -Be 0
+            @($global:pub.Requests | Where-Object Uri -EQ $auth.Url).Count | Should -Be 1
+        }
+        It 'stops at the first ingress change after <Count> writes' -ForEach @(
+            @{Count=0},@{Count=1},@{Count=3}
+        ) {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.MoveDuringGraph=$Count
+            { & $entry @params } | Should -Throw '*ingress changed*'
+            $global:pub.Writes.Count | Should -Be $Count
+            $auth.Applied | Should -BeFalse
+        }
+        It 'rejects an existing narrower policy before any writes' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.PreConfig=$auth.Config
+            $auth.Config.properties.identityProviders.azureActiveDirectory.validation.defaultAuthorizationPolicy=@{
+                allowedPrincipals=@{groups=@($auth.Group.id)}
+            }
+            { & $entry @params } | Should -Throw '*restrictions*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'rejects a nonsecurity group before mutation' {
+            $auth.Group.securityEnabled=$false
+            { & $entry @params -SecurityGroup $auth.Group.id } | Should -Throw '*security group*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'stops a changed audience between planning and apply' {
+            $plan = & $entry @params -SecurityGroup $auth.Group.id -PlanOnly
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            { & $entry @params -ExpectedAuthPlan $plan } | Should -Throw '*selection changed*'
+            $global:pub.Writes.Count | Should -Be 0
+        }
         It 'requires authentication and reads back tenant-wide policy after the existing PUT' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
             $result = & $entry @params
             $result.CurrentAuthEnabled | Should -BeTrue
             $result.AuthAccessScope | Should -Be 'TenantWide'
             $auth.PagesRead | Should -Be 0
             $calls = @($global:pub.Requests | Where-Object Uri -EQ $auth.Url)
-            ($calls.Method -join ',') | Should -Be 'GET,PUT,GET'
-            $payload = ($calls[1].Body | ConvertFrom-Json).properties
-            $payload.globalValidation.requireAuthentication | Should -BeTrue
+            ($calls.Method -join ',') | Should -Be 'GET,GET,PUT,GET'
+            $payload = (($calls | Where-Object Method -EQ 'PUT').Body | ConvertFrom-Json).properties
+            $payload.globalValidation.PSObject.Properties.Name | Should -Not -Contain 'requireAuthentication'
+            $payload.globalValidation.unauthenticatedClientAction | Should -BeExactly 'RedirectToLoginPage'
+            $payload.globalValidation.excludedPaths.Count | Should -Be 0
             $payload.globalValidation.redirectToProvider | Should -BeExactly 'azureactivedirectory'
             $payload.identityProviders.azureActiveDirectory.enabled | Should -BeTrue
-            $global:pub.Writes.Count | Should -Be 5
+            $global:pub.Writes.Count | Should -Be 4
+            @($global:pub.Writes | Where-Object { $_ -match 'PATCH .*servicePrincipals' }).Count | Should -Be 0
         }
         It 'checks the new restricted grant independently after apply' {
             $auth.Sp.appRoleAssignmentRequired = $true
@@ -656,19 +761,20 @@ AfterAll {
             $auth.PagesRead | Should -Be 4
             $global:pub.Writes.Count | Should -Be 5
         }
-        It 'does no managed apply or Graph read for <Mode>' -ForEach @(@{Mode='PlanOnly'},@{Mode='SkipAuthSetup'}) {
+        It 'does no managed apply for <Mode>' -ForEach @(@{Mode='PlanOnly'},@{Mode='SkipAuthSetup'}) {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
             $params[$Mode] = $true
             $result = & $entry @params
             $result.CurrentAuthEnabled | Should -BeFalse
             $global:pub.Writes.Count | Should -Be 0
-            @($global:pub.Requests | Where-Object Uri -Match 'graph.microsoft.com').Count | Should -Be 0
         }
         It 'rejects <_> after a successful PUT' -ForEach @(
-            'ArmId','Ingress','ReadDenied','Platform','MissingRequirement','Anonymous','StringTrue','ArrayPlatform','Action','RedirectProvider',
+            'ArmId','Ingress','ReadDenied','Platform','MissingAction','ExtraPolicy','ClaimChecks','Anonymous','StringTrue','ArrayPlatform','Action','RedirectProvider',
             'Exclusion','AdditionalProvider','DisabledEntra','Issuer','Client','Audience','ExtraAudience','ScalarAudience',
             'Application','ApplicationClient','MultiTenant','CallbackCase','ExtraCallback','SpaCallback',
             'Principal','PrincipalClient','TenantPolicy','UntypedPolicy','MissingPolicy'
         ) {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
             $properties = $auth.Config.properties
             $validation = $properties.globalValidation
             $aad = $properties.identityProviders.azureActiveDirectory
@@ -678,7 +784,9 @@ AfterAll {
                 Ingress { $auth.MoveHost = $true }
                 ReadDenied { $auth.FailRead = $true }
                 Platform { $properties.platform.enabled = $false }
-                MissingRequirement { $validation.Remove('requireAuthentication') }
+                MissingAction { $validation.Remove('unauthenticatedClientAction') }
+                ExtraPolicy { $aad.validation.defaultAuthorizationPolicy=@{allowedPrincipals=@{groups=@($auth.Group.id)}} }
+                ClaimChecks { $aad.validation.jwtClaimChecks=@{allowedClientApplications=@($auth.AppId)} }
                 Anonymous { $validation.requireAuthentication = $false }
                 StringTrue { $validation.requireAuthentication = 'true' }
                 ArrayPlatform { $properties.platform = @($properties.platform) }
@@ -706,7 +814,7 @@ AfterAll {
             }
             { & $entry @params } | Should -Throw 'Managed hosted auth readback failed for *Review applied state before retrying.'
             $auth.Applied | Should -BeTrue
-            $global:pub.Writes.Count | Should -Be 5
+            $global:pub.Writes.Count | Should -Be 4
         }
         It 'rejects restricted <_> after the grant and PUT' -ForEach @(
             'Unrestricted','Missing','WrongGroup','User','WrongRole','WrongResource','Duplicate','LateExtra','Partial',
@@ -754,24 +862,28 @@ AfterAll {
             }
         }
         It 'binds an existing registration across patch and final readback' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
             $auth.Apps.value = @($auth.App)
             $result = & $entry @params
             $result.AppRegistrationClientId | Should -Be $auth.ClientId
             @($global:pub.Requests | Where-Object { $_.Uri -like "*/applications/$($auth.AppId)?*" -and $_.Method -eq 'GET' }).Count | Should -Be 2
         }
         It 'stops when an existing application changes identity after PATCH' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
             $auth.Apps.value = @($auth.App)
             $auth.Updated.id = $auth.SpId
             { & $entry @params } | Should -Throw '*identity changed*'
             $global:pub.Writes.Count | Should -Be 1
         }
         It 'rejects a shared registration before changing its callbacks' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
             $auth.App.web.redirectUris += 'https://other.invalid'
             $auth.Apps.value = @($auth.App)
             { & $entry @params } | Should -Throw '*one matching value*'
             $global:pub.Writes.Count | Should -Be 0
         }
         It 'rejects incomplete discovery before creating an application' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
             $auth.Apps['@odata.nextLink'] = $auth.Next
             { & $entry @params } | Should -Throw '*Incomplete*discovery*'
             $global:pub.Writes.Count | Should -Be 0
@@ -780,24 +892,65 @@ AfterAll {
             { & $entry @params -SecurityGroup $auth.SpId } | Should -Throw '*security group*'
             $global:pub.Writes.Count | Should -Be 0
         }
-        It 'does not attempt a grant or PUT with an incomplete prior inventory' {
+        It 'refuses unexpected grants before template or Graph writes through <Publisher>' -ForEach @(
+            @{Publisher='Publish-HostedSurface'}, @{Publisher='Publish-Deployment'}
+        ) {
+            $env:WEB_KIND='containerapp'
+            $auth.PreConfig=$auth.Config
+            $auth.Apps.value=@($auth.App)
+            $auth.ExistingSp=@{id=$auth.SpId;appId=$auth.ClientId;appRoleAssignmentRequired=$true}
+            $auth.Before=@(@{value=$auth.After[0].value;'@odata.nextLink'=$auth.Next},$auth.After[0])
+            { & "$root/scripts/$Publisher.ps1" @params -SecurityGroup $auth.Group.id } | Should -Throw '*complete group assignment inventory*'
+            $auth.PagesRead | Should -Be 2
+            $global:pub.Writes.Count | Should -Be 0
+        }
+        It 'never switches off an enterprise app assignment requirement found during apply' {
+            $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
+            $auth.PreSp.appRoleAssignmentRequired=$true
+            { & $entry @params } | Should -Throw '*widen*'
+            @($global:pub.Writes | Where-Object { $_ -match 'PATCH .*servicePrincipals' }).Count | Should -Be 0
+            $auth.Applied | Should -BeFalse
+        }
+        It 'checks the inventory of a new enterprise application before consent or policy writes' {
             $auth.Before[0]['@odata.nextLink'] = 'https://other.invalid/'
             { & $entry @params -SecurityGroup $auth.Group.id } | Should -Throw '*complete group assignment inventory*'
-            $global:pub.Writes.Count | Should -Be 4
+            ($global:pub.Writes -join ',') | Should -Be 'HTTP POST https://graph.microsoft.com/v1.0/applications,HTTP POST https://graph.microsoft.com/v1.0/servicePrincipals'
+        }
+        It 'admits exact existing restricted inventory before the first Graph write' {
+            $auth.PreConfig=$auth.Config
+            $auth.Apps.value=@($auth.App)
+            $auth.Sp.appRoleAssignmentRequired=$true
+            $auth.ExistingSp=$auth.Sp
+            $auth.Before=$auth.After
+            $result = & $entry @params -SecurityGroup $auth.Group.id
+            $result.AuthAccessScope | Should -Be 'SecurityGroupRestricted'
+            $firstWrite = @($global:pub.Requests | Where-Object Method -NE GET)[0]
+            $inventory = @($global:pub.Requests | Where-Object { $_.Uri.StartsWith($auth.Collection) })[0]
+            $global:pub.Requests.IndexOf($inventory) | Should -BeLessThan $global:pub.Requests.IndexOf($firstWrite)
+        }
+        It 'does not attempt a grant or PUT with an incomplete prior inventory' {
+            $auth.Apps.value=@($auth.App)
+            $auth.ExistingSp=@{id=$auth.SpId;appId=$auth.ClientId;appRoleAssignmentRequired=$true}
+            $auth.Before[0]['@odata.nextLink'] = 'https://other.invalid/'
+            { & $entry @params -SecurityGroup $auth.Group.id } | Should -Throw '*complete group assignment inventory*'
+            $global:pub.Writes.Count | Should -Be 0
             $auth.Applied | Should -BeFalse
         }
     }
     It 'uses a tenant-bound Graph token for actual hosted auth mutations' {
+        $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
         & "$root/scripts/Set-HostedSurfaceAuth.ps1" @target -ResourceGroupName rg -ContainerAppName ca | Out-Null
         $global:pub.Writes.Count | Should -BeGreaterThan 3
         @($global:pub.TokenRequests | Where-Object {$_ -match "--resource https://graph.microsoft.com --output json --only-show-errors --tenant $tenant"}).Count | Should -BeGreaterThan 0
     }
     It 'rejects mismatched Graph tenant metadata before hosted auth mutation' {
+        $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
         $global:pub.GraphMismatch=$true
         {& "$root/scripts/Set-HostedSurfaceAuth.ps1" @target -ResourceGroupName rg -ContainerAppName ca | Out-Null} | Should -Throw '*matching the explicit Azure target*'
         $global:pub.Writes.Count | Should -Be 0
     }
     It 'stops hosted auth after the first mutation when subscription state changes' {
+        $env:HOSTED_AUTH_ALLOW_TENANT_WIDE='true'
         $global:pub.DisableAfter=1
         {& "$root/scripts/Set-HostedSurfaceAuth.ps1" @target -ResourceGroupName rg -ContainerAppName ca | Out-Null} | Should -Throw '*Enabled*'
         $global:pub.Writes.Count | Should -Be 1

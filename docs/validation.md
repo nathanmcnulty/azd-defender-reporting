@@ -328,25 +328,36 @@ native deployment, workload, delivery and cleanup gates.
 
 Before publishing, confirm the viewer policy with the owner. Set
 `HOSTED_AUTH_SECURITY_GROUP` to the approved security group object ID or a
-unique name. Omitting the group selects tenant-wide authenticated access and
-requires a separate owner decision. Keep target and viewer identifiers private.
+unique name. For approved tenant-wide access only, leave the group unset and
+set `HOSTED_AUTH_ALLOW_TENANT_WIDE=true`. Missing and conflicting selections
+stop publication. The publisher never disables an assignment requirement.
+Keep target and viewer identifiers private.
 
-Managed publication requests explicit `globalValidation.requireAuthentication`
-and the Entra login redirect. After the PUT the publisher checks the same app
-and ingress, reads `authConfigs/current`, and verifies the enabled platform and
-provider, tenant issuer, sole client audience and absence of path exclusions.
-It checks the single-tenant registration and exact callback, then the enterprise
-app's client ID and assignment requirement. Restricted mode also requires one
-default-role assignment to the approved group across all returned pages.
-Unexpected grants or callbacks stop publication. The publisher does not remove them.
+The managed publisher checks the target and selection before template or
+Graph writes. Reusing an app requires the exact callback, single-tenant sign-in
+and agreement with any existing hosted client ID. Existing restricted
+inventories must be readable before modifying the registration. A newly
+created enterprise app gets its first inventory check once its ID exists,
+before consent or assignment changes. Ingress is checked again before writes.
 
-The pinned Bicep schema for `2024-03-01` does not declare
-`requireAuthentication`. Provider support and persistence remain unverified.
-An omitted field, incomplete read or mismatched policy stops the publisher.
-A failure after application can leave changes in place. Inspect the approved
-target privately before any retry. Planning and skipped auth setup provide no
-managed policy verification. A successful readback still needs separate
-viewer and workload evidence.
+The [Container Apps 2024-03-01 schema](https://learn.microsoft.com/en-us/azure/templates/microsoft.app/2024-03-01/containerapps/authconfigs#globalvalidation)
+uses `unauthenticatedClientAction`. It does not define `requireAuthentication`.
+Managed publication enables the platform and Entra provider, sets
+`RedirectToLoginPage`, names the Entra provider and excludes no paths.
+Microsoft describes a [login redirect as authentication enforcement](https://learn.microsoft.com/en-us/azure/container-apps/authentication#authorization-behavior).
+
+After the PUT the publisher reads the same app and `authConfigs/current`.
+It verifies that policy, the exact tenant issuer and sole client audience,
+the dedicated registration and callback, and the enterprise app assignment
+requirement. Additional Entra validation restrictions stop verification.
+Restricted mode requires exactly one default-role grant to the selected group
+across all pages. Unexpected grants or callbacks are never removed.
+
+Incomplete or inconsistent reads stop publication. Changes may already have
+been applied. Inspect the approved target privately before any retry. Planning
+and skipped setup provide no managed verification. Offline checks cannot
+establish live persistence, anonymous route protection, viewer membership or
+workload provenance. Each requires separate authorization and evidence.
 
 For the hosted Easy Auth cells, use `Test-LiveDeployment.ps1 -RequireAnonymousDenial`
 with the exact target selectors and no bearer. This requires HTTP 401 or 403,

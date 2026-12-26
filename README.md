@@ -48,7 +48,7 @@ The **hosted web surface** is a blob-backed Container App:
 - image default: `docker.io/library/caddy:alpine`
 - wrapper publish scripts: `scripts\Publish-Deployment.ps1` (top-level) and `scripts\Publish-HostedSurface.ps1` (hosted-only)
 - runtime behavior: managed identity reads the `dashboards` container and serves the latest hosted dashboard or a placeholder page
-- default hosted publish behavior: configure Entra ID Easy Auth; use a security-group restriction when configured, otherwise allow any authenticated user in the tenant unless you explicitly opt out
+- managed hosted publish requires a selected Entra security group or explicit tenant-wide approval
 
 ## Deployment model
 
@@ -100,10 +100,17 @@ See [docs/upstream-integration.md](docs/upstream-integration.md) for the exact b
    azd env set COMPUTE_KIND automation
    azd env set WEB_KIND none
    azd env set DEFENDER_REPORTING_REF <explicit-release-or-sha>  # bypasses the tested default lock
-   azd env set HOSTED_AUTH_SECURITY_GROUP "Dashboard Viewers"  # optional; omit for tenant-wide authenticated-user access
    ```
 
-4. Validate, provision, publish, and optionally smoke test through the unified entrypoint. Before provisioning, the selected azd environment must match the subscription, tenant, and any explicit resource group.
+4. For managed hosted publishing, choose the approved security group before provisioning.
+
+   ```powershell
+   azd env set HOSTED_AUTH_SECURITY_GROUP "Dashboard Viewers"
+   ```
+
+   For owner-approved tenant-wide access, leave the group unset and explicitly set `HOSTED_AUTH_ALLOW_TENANT_WIDE=true` in the selected environment. The publisher refuses to disable an existing assignment requirement.
+
+5. Validate, provision, publish, and optionally smoke test through the unified entrypoint. Before provisioning, the selected azd environment must match the subscription, tenant, and any explicit resource group.
 
    ```powershell
    azd env set AZURE_RESOURCE_GROUP <rg>
@@ -124,7 +131,7 @@ See [docs/upstream-integration.md](docs/upstream-integration.md) for the exact b
    .\scripts\Publish-Deployment.ps1 -ResourceGroupName <rg>
    ```
 
-   Hosted publish now defaults to the secured Easy Auth path. If `HOSTED_AUTH_SECURITY_GROUP` (or `-SecurityGroup`) is set, the wrapper restricts access to that Entra group. If it is omitted, the wrapper still configures Easy Auth but allows any authenticated user in the tenant. If you intentionally want to leave auth management to another process, pass `-SkipAuthSetup` or set `SKIP_HOSTED_AUTH_SETUP=true`. That opt-out skips wrapper auth management and preserves any existing Easy Auth configuration already on the Container App.
+   Hosted publish now defaults to the secured Easy Auth path. If `HOSTED_AUTH_SECURITY_GROUP` (or `-SecurityGroup`) is set, the wrapper restricts access to that Entra group. Missing or conflicting viewer selections stop managed publication. If you intentionally want to leave auth management to another process, pass `-SkipAuthSetup` or set `SKIP_HOSTED_AUTH_SETUP=true`. That opt-out skips wrapper auth management and preserves any existing Easy Auth configuration already on the Container App.
 
    You can still run the narrower entrypoints directly when needed:
 
@@ -132,7 +139,6 @@ See [docs/upstream-integration.md](docs/upstream-integration.md) for the exact b
    .\scripts\Publish-FunctionAppPackage.ps1 -ResourceGroupName <rg> -FunctionAppName <func>
    .\scripts\Publish-AutomationRunbook.ps1 -ResourceGroupName <rg> -AutomationAccountName <account>
    .\scripts\Publish-HostedSurface.ps1 -ResourceGroupName <rg> -ContainerAppName <app> -SecurityGroup "Dashboard Viewers"
-   .\scripts\Publish-HostedSurface.ps1 -ResourceGroupName <rg> -ContainerAppName <app>  # tenant-wide authenticated-user access
    ```
 
 At this stage the wrapper provisions the Azure resource matrix, validates the local contracts, and can publish the upstream Function App, Automation Account, template assets, and hosted Container App surfaces when the upstream repo path or ref is available.
@@ -175,6 +181,6 @@ GitHub Actions runs this suite for pull requests, `main`, weekly schedules, and 
 
 Protect `main` by requiring the **Validate wrapper contracts / validate** check, requiring pull requests and at least one approval, dismissing stale approvals, requiring conversations to be resolved, and preventing force pushes and branch deletion.
 
-For hosted Easy Auth, use a dedicated Entra application registration and security group. Assign at least two application owners, periodically review group membership, reuse the registration for the same environment rather than creating duplicates, and delete the registration plus environment-specific group when the deployment is permanently removed. `HOSTED_AUTH_SECURITY_GROUP` limits access to that group; omitting it allows any authenticated user in the tenant.
+For hosted Easy Auth, use a dedicated Entra application registration and security group. Assign at least two application owners, periodically review group membership, reuse the registration for the same environment rather than creating duplicates, and delete the registration plus environment-specific group when the deployment is permanently removed. `HOSTED_AUTH_SECURITY_GROUP` limits access to that group. See the [managed auth checks](docs/validation.md#managed-hosted-authentication).
 
 See [docs/validation.md](docs/validation.md) for details.

@@ -1,7 +1,7 @@
 #Requires -Version 7.6
 # Managed Easy Auth only. Never return provider bodies or continuation URLs to the operator.
 function Get-ManagedAuthObject {
-    param([string]$Url)
+    param([string]$Url, [switch]$AllowNotFound)
 
     # Keep the publisher's target and token checks. Partial responses and ambiguous
     # JSON cannot establish effective policy, even when a matching item is visible.
@@ -13,6 +13,7 @@ function Get-ManagedAuthObject {
     try {
         $response = Invoke-WebRequest -Method GET -Uri $Url -Headers $headers -UseBasicParsing:$true `
             -SkipHttpErrorCheck:$true -MaximumRedirection 0 -TimeoutSec 120
+        if ($AllowNotFound -and $response.StatusCode -eq 404) { return $null }
         if ($response.StatusCode -ne 200) { throw 'Incomplete response.' }
         $options = [System.Text.Json.JsonDocumentOptions]::new()
         $options.AllowDuplicateProperties = $false
@@ -116,14 +117,77 @@ function Test-ExactGroupAssignment {
     catch { throw 'Managed hosted auth could not verify the complete group assignment inventory.' }
 }
 
+function Resolve-ManagedAudience {
+    param([string]$Group)
+
+    # A failed or conflicting azd read cannot authorize opening up an existing app.
+    $hasAzd = $null -ne (Get-Command -Name azd -ErrorAction SilentlyContinue)
+    $selected = Get-AzdEnvironmentValues -Refresh -RequireSuccessfulRead:$hasAzd
+    $groups = @($Group, $env:HOSTED_AUTH_SECURITY_GROUP, $selected['HOSTED_AUTH_SECURITY_GROUP']) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+    $choices = @($env:HOSTED_AUTH_ALLOW_TENANT_WIDE, $selected['HOSTED_AUTH_ALLOW_TENANT_WIDE']) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+    if (@($groups).Count -gt 1 -or @($choices).Count -gt 1 -or
+        ($choices -and $choices -notmatch '\A(?:true|false)\z') -or ($groups -and $choices -eq 'true')) {
+        throw 'Ambiguous managed viewer policy. Select only one group or explicit tenant-wide access.'
+    }
+    if ($groups) { return [string]$groups }
+    if ($choices -eq 'true') { return '' }
+    throw 'Select a managed viewer group or explicitly set HOSTED_AUTH_ALLOW_TENANT_WIDE=true before publishing.'
+}
+
+function Assert-ManagedIngress {
+    $fresh = Get-AzCliJson -Arguments $containerAppArguments
+    Assert-PublishResourceId -Resource $fresh -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.App/containerApps' -Name $ContainerAppName
+    if ($fresh.fqdn -isnot [string] -or -not $fresh.fqdn.Equals($containerApp.fqdn)) {
+        throw 'Managed Container App ingress changed. Stop before further writes.'
+    }
+}
+
+function Assert-NoAdditionalViewerPolicy {
+    param($Validation)
+    if ($Validation -isnot [pscustomobject]) { throw 'Invalid Entra validation policy.' }
+    foreach ($property in $Validation.PSObject.Properties) {
+        if (-not $property.Name.Equals('allowedAudiences') -and $null -ne $property.Value) {
+            throw 'Additional Entra access restrictions require independent policy review.'
+        }
+    }
+}
+
+function Get-ManagedAuthBinding {
+    $config = Get-ManagedAuthObject -Url $authConfigUrl -AllowNotFound
+    if ($null -eq $config) { return [pscustomobject]@{ Enabled=$false; ClientId='' } }
+    if ($config.id -isnot [string] -or -not $config.id.Equals("$($containerApp.id)/authConfigs/current", [StringComparison]::OrdinalIgnoreCase) -or
+        $config.properties.platform.enabled -isnot [bool]) { throw 'Invalid existing managed authentication binding.' }
+
+    $enabled = $config.properties.platform.enabled
+    $providers = $config.properties.PSObject.Properties['identityProviders']?.Value
+    if ($null -eq $providers -and -not $enabled) { return [pscustomobject]@{ Enabled=$false; ClientId='' } }
+    $aad = $providers.azureActiveDirectory
+    Assert-NoAdditionalViewerPolicy $aad.validation
+    Assert-ManagedObjectId $aad.registration.clientId
+    return [pscustomobject]@{ Enabled=$enabled; ClientId=$aad.registration.clientId }
+}
+
+function Assert-ManagedRegistration {
+    param($Registration, [string]$RedirectUri)
+    if ($Registration.signInAudience -isnot [string] -or -not $Registration.signInAudience.Equals('AzureADMyOrg') -or
+        $Registration.web -isnot [pscustomobject]) { throw 'Expected a dedicated single-tenant registration.' }
+    Assert-SingleAuthValue $Registration.web.redirectUris $redirectUri
+    foreach ($kind in 'spa', 'publicClient') {
+        $other = $Registration.PSObject.Properties[$kind]?.Value
+        if ($null -ne $other -and ($other -isnot [pscustomobject] -or $other.redirectUris -isnot [array] -or $other.redirectUris.Count)) {
+            throw 'Unexpected registration callback.'
+        }
+    }
+}
+
 function Get-VerifiedManagedAuthState {
     param([string]$ClientId, [string]$ApplicationId, [string]$PrincipalId, [string]$GroupId)
 
     $check = 'Container App ingress'
     try {
-        $fresh = Get-AzCliJson -Arguments $containerAppArguments
-        Assert-PublishResourceId -Resource $fresh -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.App/containerApps' -Name $ContainerAppName
-        if ($fresh.fqdn -isnot [string] -or -not $fresh.fqdn.Equals($containerApp.fqdn)) { throw 'Changed ingress.' }
+        Assert-ManagedIngress
 
         $check = 'Container App authConfigs/current'
         $config = Get-ManagedAuthObject -Url $authConfigUrl
@@ -134,10 +198,11 @@ function Get-VerifiedManagedAuthState {
         foreach ($section in @($properties, $properties.platform, $globalValidation, $providers, $aad, $aad.registration, $aad.validation)) {
             if ($section -isnot [pscustomobject]) { throw 'Invalid authentication section.' }
         }
+        $requirement = $globalValidation.PSObject.Properties['requireAuthentication']
         $excluded = $globalValidation.PSObject.Properties['excludedPaths']?.Value
         if ($config.id -isnot [string] -or -not $config.id.Equals("$($containerApp.id)/authConfigs/current", [StringComparison]::OrdinalIgnoreCase) -or
             $properties.platform.enabled -isnot [bool] -or -not $properties.platform.enabled -or
-            $globalValidation.requireAuthentication -isnot [bool] -or -not $globalValidation.requireAuthentication -or
+            ($null -ne $requirement -and ($requirement.Value -isnot [bool] -or -not $requirement.Value)) -or
             $globalValidation.unauthenticatedClientAction -isnot [string] -or -not $globalValidation.unauthenticatedClientAction.Equals('RedirectToLoginPage') -or
             $globalValidation.redirectToProvider -isnot [string] -or -not $globalValidation.redirectToProvider.Equals('azureactivedirectory', [StringComparison]::OrdinalIgnoreCase) -or
             ($null -ne $excluded -and ($excluded -isnot [array] -or $excluded.Count)) -or
@@ -146,6 +211,7 @@ function Get-VerifiedManagedAuthState {
             $aad.registration.openIdIssuer -isnot [string] -or -not $aad.registration.openIdIssuer.Equals("https://login.microsoftonline.com/$TenantId/v2.0")) {
             throw 'Unexpected authentication policy.'
         }
+        Assert-NoAdditionalViewerPolicy $aad.validation
         Assert-SingleAuthValue $aad.validation.allowedAudiences $ClientId
         foreach ($provider in $providers.PSObject.Properties) {
             if ($provider.Name -ne 'azureActiveDirectory' -and $null -ne $provider.Value -and
@@ -155,16 +221,10 @@ function Get-VerifiedManagedAuthState {
         $check = 'single-tenant application and callback'
         $app = Get-ManagedAuthObject -Url "$graphApiBaseUrl/v1.0/applications/${ApplicationId}?`$select=id,appId,signInAudience,web,spa,publicClient"
         if ($app.id -isnot [string] -or -not $app.id.Equals($ApplicationId, [StringComparison]::OrdinalIgnoreCase) -or
-            $app.appId -isnot [string] -or -not $app.appId.Equals($ClientId, [StringComparison]::OrdinalIgnoreCase) -or
-            $app.signInAudience -isnot [string] -or -not $app.signInAudience.Equals('AzureADMyOrg')) {
+            $app.appId -isnot [string] -or -not $app.appId.Equals($ClientId, [StringComparison]::OrdinalIgnoreCase)) {
             throw 'Unexpected registration.'
         }
-        if ($app.web -isnot [pscustomobject]) { throw 'Invalid web registration.' }
-        Assert-SingleAuthValue $app.web.redirectUris $redirectUri
-        foreach ($kind in 'spa', 'publicClient') {
-            $other = $app.PSObject.Properties[$kind]?.Value
-            if ($null -ne $other -and ($other -isnot [pscustomobject] -or $other.redirectUris -isnot [array] -or $other.redirectUris.Count)) { throw 'Unexpected callback.' }
-        }
+        Assert-ManagedRegistration $app $redirectUri
 
         $check = 'enterprise application assignment policy'
         $principal = Get-ManagedAuthObject -Url "$graphApiBaseUrl/v1.0/servicePrincipals/${PrincipalId}?`$select=id,appId,appRoleAssignmentRequired"

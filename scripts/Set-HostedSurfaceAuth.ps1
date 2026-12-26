@@ -11,6 +11,7 @@ param(
     [string]$SecurityGroup = '',
     [string]$AppRegistrationDisplayName = '',
     [switch]$SkipAuthSetup,
+    [object]$ExpectedAuthPlan,
     [switch]$PlanOnly
 )
 
@@ -120,53 +121,25 @@ function Resolve-ExistingApplication {
     $queryUrl = '{0}/v1.0/applications?{1}&{2}' -f `
         $graphApiBaseUrl, `
         (Join-QueryParameter -Name '$filter' -Value ("displayName eq '$escapedName'")), `
-        (Join-QueryParameter -Name '$select' -Value 'id,appId,displayName,web,requiredResourceAccess')
+        (Join-QueryParameter -Name '$select' -Value 'id,appId,displayName,signInAudience,web,spa,publicClient')
 
     $existingApps = Get-ManagedAuthCandidates -Url $queryUrl
-    $redirectMatchedApps = @($existingApps | Where-Object { @($_.web.redirectUris) -contains $RedirectUri })
+    if ($existingApps.Count -gt 1) { throw 'Ambiguous managed Entra application. Specify a unique registration display name.' }
+    if ($existingApps.Count -eq 0) { return $null }
 
-    if ($redirectMatchedApps.Count -eq 1) {
-        return $redirectMatchedApps[0]
-    }
-    if ($existingApps.Count -gt 1) {
-        throw 'Ambiguous managed Entra application. Specify a unique registration display name.'
-    }
-
-    if ($existingApps.Count -eq 1) {
-        return $existingApps[0]
-    }
-
-    return $null
+    $candidate = $existingApps[0]
+    Assert-ManagedObjectId $candidate.appId
+    Assert-ManagedRegistration $candidate $RedirectUri
+    return $candidate
 }
 
 function Ensure-ApplicationRegistration {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$DisplayName,
-        [Parameter(Mandatory = $true)]
-        [string]$RedirectUri
-    )
-
-    $existingApplication = Resolve-ExistingApplication -DisplayName $DisplayName -RedirectUri $RedirectUri
-    $existingRedirectUris = @()
-    if ($null -ne $existingApplication -and $null -ne $existingApplication.web) {
-        $existingRedirectUris = @($existingApplication.web.redirectUris)
-        if ($existingRedirectUris.Count) {
-            # The publisher preserves existing redirects. Refuse to modify a shared registration.
-            Assert-SingleAuthValue $existingRedirectUris $RedirectUri
-        }
-    }
-
+    param([string]$DisplayName, [string]$RedirectUri, $ExistingApplication)
     $appBody = @{
         displayName = $DisplayName
         signInAudience = 'AzureADMyOrg'
         web = @{
-            redirectUris = @(
-                @($existingRedirectUris) + $RedirectUri |
-                    Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
-                    Select-Object -Unique
-            )
+            redirectUris = @($RedirectUri)
             implicitGrantSettings = @{
                 enableIdTokenIssuance = $true
             }
@@ -194,7 +167,7 @@ function Ensure-ApplicationRegistration {
     return $updated
 }
 
-function Ensure-ServicePrincipal {
+function Resolve-ExistingServicePrincipal {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
@@ -211,10 +184,25 @@ function Ensure-ServicePrincipal {
         throw 'Multiple enterprise applications matched the managed client ID.'
     }
 
-    if ($servicePrincipals.Count -eq 1) {
-        return $servicePrincipals[0]
+    if ($servicePrincipals.Count -eq 0) { return $null }
+    $principal = $servicePrincipals[0]
+    Assert-ManagedObjectId $principal.appId
+    if ($principal.appId -ne $AppClientId -or $principal.appRoleAssignmentRequired -isnot [bool]) {
+        throw 'Invalid enterprise application binding.'
     }
+    if ($null -eq $securityGroupDefinition -and $principal.appRoleAssignmentRequired) {
+        throw 'Refusing to widen an assignment-restricted enterprise application.'
+    }
+    if ($null -ne $securityGroupDefinition) {
+        Test-ExactGroupAssignment $principal.id $securityGroupDefinition.Id | Out-Null
+    }
+    return $principal
+}
 
+function Ensure-ServicePrincipal {
+    param([string]$AppClientId, $ExistingPrincipal)
+    if ($null -ne $ExistingPrincipal) { return $ExistingPrincipal }
+    Assert-ManagedIngress
     return Invoke-AzRestJson -Method POST -Url "$graphApiBaseUrl/v1.0/servicePrincipals" -Body (@{ appId = $AppClientId } | ConvertTo-Json)
 }
 
@@ -251,6 +239,7 @@ function Ensure-DelegatedPermissionGrant {
         scope = 'openid email profile'
     } | ConvertTo-Json
 
+    Assert-ManagedIngress
     try {
         Invoke-AzRestJson -Method POST -Url "$graphApiBaseUrl/v1.0/oauth2PermissionGrants" -Body $grantBody | Out-Null
     }
@@ -273,6 +262,18 @@ function Ensure-ServicePrincipalAssignmentRequirement {
         [bool]$Required
     )
 
+    # Avoid disabling a restriction that changed since discovery.
+    if (-not $Required) {
+        $current = Get-ManagedAuthObject -Url "$graphApiBaseUrl/v1.0/servicePrincipals/${ServicePrincipalObjectId}?`$select=id,appId,appRoleAssignmentRequired"
+        Assert-ManagedObjectId $current.id
+        Assert-ManagedObjectId $current.appId
+        if ($current.id -ne $ServicePrincipalObjectId -or $current.appId -ne $application.appId -or
+            $current.appRoleAssignmentRequired -isnot [bool] -or $current.appRoleAssignmentRequired) {
+            throw 'Refusing to widen an unverified or assignment-restricted enterprise application.'
+        }
+        return
+    }
+    Assert-ManagedIngress
     $patchBody = @{ appRoleAssignmentRequired = $Required } | ConvertTo-Json
     Invoke-AzRestJson -Method PATCH -Url "$graphApiBaseUrl/v1.0/servicePrincipals/$ServicePrincipalObjectId" -Body $patchBody | Out-Null
 }
@@ -286,14 +287,13 @@ function Ensure-SecurityGroupAssignment {
         [string]$SecurityGroupId
     )
 
-    if (Test-ExactGroupAssignment $ServicePrincipalObjectId $SecurityGroupId) { return }
-
     $assignmentBody = @{
         principalId = $SecurityGroupId
         resourceId = $ServicePrincipalObjectId
         appRoleId = $zeroGuid
     } | ConvertTo-Json
 
+    Assert-ManagedIngress
     try {
         Invoke-AzRestJson -Method POST -Url "$graphApiBaseUrl/v1.0/servicePrincipals/$ServicePrincipalObjectId/appRoleAssignments" -Body $assignmentBody | Out-Null
     }
@@ -380,7 +380,14 @@ Assert-PublishResourceId -Resource $containerApp -ResourceGroupName $ResourceGro
 $containerAppUrl = 'https://{0}' -f ([string]$containerApp.fqdn)
 $redirectUri = '{0}/.auth/login/aad/callback' -f $containerAppUrl
 $authConfigUrl = "https://management.azure.com/subscriptions/$subscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.App/containerApps/$ContainerAppName/authConfigs/current?api-version=$containerAppApiVersion"
-$currentAuthState = Get-CurrentAuthState -AuthConfigUrl $authConfigUrl
+if ($resolvedSkipAuthSetup) {
+    $currentAuthState = Get-CurrentAuthState -AuthConfigUrl $authConfigUrl
+}
+else {
+    . (Join-Path $PSScriptRoot 'ManagedHostedAuth.ps1')
+    $resolvedSecurityGroup = Resolve-ManagedAudience -Group $resolvedSecurityGroup
+    $currentAuthState = Get-ManagedAuthBinding
+}
 
 $result = [PSCustomObject]@{
     ResourceGroupName = $ResourceGroupName
@@ -410,19 +417,9 @@ if ($resolvedSkipAuthSetup) {
     return
 }
 
-. (Join-Path $PSScriptRoot 'ManagedHostedAuth.ps1')
 $expectedHost = '\A' + [regex]::Escape($ContainerAppName) + '(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.azurecontainerapps\.io\z'
 if ($containerApp.fqdn -isnot [string] -or $containerApp.fqdn -notmatch $expectedHost -or $containerApp.fqdn.Length -gt 253) {
     throw 'Container App ingress does not match the approved public-cloud endpoint.'
-}
-
-if ([string]::IsNullOrWhiteSpace($resolvedSecurityGroup)) {
-    Write-Warning 'HOSTED_AUTH_SECURITY_GROUP was not provided. Hosted Easy Auth will be configured for tenant-wide authenticated-user access instead of security-group restriction.'
-
-    if ($PlanOnly) {
-        $result
-        return
-    }
 }
 
 $securityGroupDefinition = $null
@@ -432,21 +429,48 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedSecurityGroup)) {
     $result.SecurityGroupDisplayName = $securityGroupDefinition.DisplayName
 }
 
+$existingApplication = Resolve-ExistingApplication -DisplayName $resolvedAppRegistrationDisplayName -RedirectUri $redirectUri
+if ($currentAuthState.ClientId -and ($null -eq $existingApplication -or $existingApplication.appId -ne $currentAuthState.ClientId)) {
+    throw 'The current hosted client does not match the selected registration.'
+}
+$existingPrincipal = $null
+if ($null -ne $existingApplication) {
+    $existingPrincipal = Resolve-ExistingServicePrincipal -AppClientId $existingApplication.appId
+    if ($currentAuthState.Enabled -and $null -eq $existingPrincipal) { throw 'The active enterprise application could not be verified.' }
+    $result.AppRegistrationClientId = $existingApplication.appId
+}
+if ($null -ne $ExpectedAuthPlan) {
+    foreach ($field in 'ContainerAppUrl','AppRegistrationDisplayName','AppRegistrationClientId','AuthAccessScope','SecurityGroupId') {
+        if (-not [string]::Equals($ExpectedAuthPlan.$field, $result.$field, [StringComparison]::Ordinal)) {
+            throw 'Managed hosted auth selection changed after publisher preflight.'
+        }
+    }
+}
+
+Assert-ManagedIngress
 if ($PlanOnly) {
     $result
     return
 }
 
-$application = Ensure-ApplicationRegistration -DisplayName $resolvedAppRegistrationDisplayName -RedirectUri $redirectUri
+$application = Ensure-ApplicationRegistration -DisplayName $resolvedAppRegistrationDisplayName -RedirectUri $redirectUri -ExistingApplication $existingApplication
 Assert-ManagedObjectId $application.id
 Assert-ManagedObjectId $application.appId
-$servicePrincipal = Ensure-ServicePrincipal -AppClientId ([string]$application.appId)
+if ($null -eq $existingApplication) {
+    $existingPrincipal = Resolve-ExistingServicePrincipal -AppClientId $application.appId
+}
+$servicePrincipal = Ensure-ServicePrincipal -AppClientId $application.appId -ExistingPrincipal $existingPrincipal
 Assert-ManagedObjectId $servicePrincipal.id
 Assert-ManagedObjectId $servicePrincipal.appId
 if ($servicePrincipal.appId -ne $application.appId) { throw 'Enterprise application client ID mismatch.' }
-Ensure-DelegatedPermissionGrant -ServicePrincipalObjectId ([string]$servicePrincipal.id) -AppClientId ([string]$application.appId)
-Ensure-ServicePrincipalAssignmentRequirement -ServicePrincipalObjectId ([string]$servicePrincipal.id) -Required ($null -ne $securityGroupDefinition)
-if ($null -ne $securityGroupDefinition) {
+# Existing enterprise apps passed inventory admission before any writes. A new
+# principal can only be inspected once its object ID exists. Admit it before
+# consent, assignment policy or assignment writes.
+$needsAssignment = $null -ne $securityGroupDefinition -and
+    -not (Test-ExactGroupAssignment $servicePrincipal.id $securityGroupDefinition.Id)
+Ensure-ServicePrincipalAssignmentRequirement -ServicePrincipalObjectId $servicePrincipal.id -Required ($null -ne $securityGroupDefinition)
+Ensure-DelegatedPermissionGrant -ServicePrincipalObjectId $servicePrincipal.id -AppClientId $application.appId
+if ($needsAssignment) {
     Ensure-SecurityGroupAssignment -ServicePrincipalObjectId ([string]$servicePrincipal.id) -SecurityGroupId $securityGroupDefinition.Id
 }
 
@@ -456,7 +480,7 @@ $authConfigPayload = @{
             enabled = $true
         }
         globalValidation = @{
-            requireAuthentication = $true
+            excludedPaths = @()
             redirectToProvider = 'azureactivedirectory'
             unauthenticatedClientAction = 'RedirectToLoginPage'
         }
@@ -475,6 +499,11 @@ $authConfigPayload = @{
     }
 } | ConvertTo-Json -Depth 10
 
+$beforePut = Get-ManagedAuthBinding
+if ($beforePut.ClientId -ne $currentAuthState.ClientId -or $beforePut.Enabled -ne $currentAuthState.Enabled) {
+    throw 'Hosted auth changed before apply. Review current configuration.'
+}
+Assert-ManagedIngress
 Invoke-AzRestJson -Method PUT -Url $authConfigUrl -Body $authConfigPayload | Out-Null
 
 $verified = Get-VerifiedManagedAuthState -ClientId $application.appId -ApplicationId $application.id `

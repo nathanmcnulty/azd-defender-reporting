@@ -12,6 +12,7 @@ param(
     [string]$RepositoryPath = $env:DEFENDER_REPORTING_PATH,
     [string]$RepositoryUrl = $env:DEFENDER_REPORTING_REPO,
     [string]$Ref = $env:DEFENDER_REPORTING_REF,
+    [object]$ExpectedAuthPlan,
     [switch]$PlanOnly,
     [switch]$SkipAuthSetup,
     [switch]$SkipTemplatePublish
@@ -119,6 +120,24 @@ if ($null -eq $containerApp -or [string]::IsNullOrWhiteSpace([string]$containerA
 Assert-PublishResourceId -Resource $containerApp -ResourceGroupName $ResourceGroupName -ResourceType 'Microsoft.App/containerApps' -Name $ContainerAppName
 
 $resolvedStorageAccountName = Resolve-StorageAccountName -ResourceGroupName $ResourceGroupName -RequestedStorageAccountName $StorageAccountName
+$authArguments = @{
+    SubscriptionId = $SubscriptionId
+    TenantId = $TenantId
+    ResourceGroupName = $ResourceGroupName
+    ContainerAppName = $ContainerAppName
+    SecurityGroup = $SecurityGroup
+    AppRegistrationDisplayName = $AppRegistrationDisplayName
+    SkipAuthSetup = [bool]$resolvedSkipAuthSetup
+}
+if (-not $resolvedSkipAuthSetup) {
+    # Check the audience and registration before template writes, then bind apply to this plan.
+    $managedPlan = & (Join-Path $PSScriptRoot 'Set-HostedSurfaceAuth.ps1') @authArguments -PlanOnly -ExpectedAuthPlan $ExpectedAuthPlan
+    if (-not $managedPlan.ContainerAppUrl.Equals("https://$($containerApp.fqdn)", [StringComparison]::Ordinal)) {
+        throw 'Managed hosted auth ingress changed during publisher preflight.'
+    }
+    $authArguments.ExpectedAuthPlan = $managedPlan
+}
+
 $templatePublishResult = if ($SkipTemplatePublish -or $PlanOnly) {
     [PSCustomObject]@{
         StorageAccountName = $resolvedStorageAccountName
@@ -153,13 +172,11 @@ $result = [PSCustomObject]@{
     SkipAuthSetup = $resolvedSkipAuthSetup
 }
 
-$authResult = & (Join-Path $PSScriptRoot 'Set-HostedSurfaceAuth.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId `
-    -ResourceGroupName $ResourceGroupName `
-    -ContainerAppName $ContainerAppName `
-    -SecurityGroup $SecurityGroup `
-    -AppRegistrationDisplayName $AppRegistrationDisplayName `
-    -SkipAuthSetup:([bool]$resolvedSkipAuthSetup) `
-    -PlanOnly:([bool]$PlanOnly)
+$authResult = if ($PlanOnly -and -not $resolvedSkipAuthSetup) {
+    $managedPlan
+} else {
+    & (Join-Path $PSScriptRoot 'Set-HostedSurfaceAuth.ps1') @authArguments -PlanOnly:([bool]$PlanOnly)
+}
 
 $result | Add-Member -NotePropertyName AuthManagementMode -NotePropertyValue $authResult.AuthManagementMode
 $result | Add-Member -NotePropertyName HostedAuthEnabled -NotePropertyValue ([bool]$authResult.CurrentAuthEnabled)

@@ -213,6 +213,14 @@ if ($ManualOnly) {
     Assert-AutomationTriggersAbsent -ResourceGroupName $resolvedResourceGroupName -AutomationAccountName ([string]$resolvedNames.AutomationAccountName)
 }
 
+$hostedArguments = @{}
+if ($mode.RequiresHostedSurface -and -not $resolvedSkipAuthSetup) {
+    $hostedArguments.ExpectedAuthPlan = & (Join-Path $PSScriptRoot 'Set-HostedSurfaceAuth.ps1') `
+        -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $resolvedResourceGroupName `
+        -ContainerAppName $resolvedNames.ContainerAppName -SecurityGroup $SecurityGroup `
+        -AppRegistrationDisplayName $AppRegistrationDisplayName -SkipAuthSetup:$false -PlanOnly
+}
+
 $templatePublishResult = if ($requiresTemplatePublish) {
     @(& (Join-Path $PSScriptRoot 'Publish-TemplateAssets.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId `
         -StorageAccountName $resolvedStorageAccountName `
@@ -260,7 +268,7 @@ if ($mode.RequiresAutomationPublish) {
 }
 
 if ($mode.RequiresHostedSurface) {
-    $hostedPublishResult = & (Join-Path $PSScriptRoot 'Publish-HostedSurface.ps1') -SubscriptionId $SubscriptionId -TenantId $TenantId `
+    $hostedPublishResult = & (Join-Path $PSScriptRoot 'Publish-HostedSurface.ps1') @hostedArguments -SubscriptionId $SubscriptionId -TenantId $TenantId `
         -ResourceGroupName $resolvedResourceGroupName `
         -ContainerAppName ([string]$resolvedNames.ContainerAppName) `
         -StorageAccountName $resolvedStorageAccountName `
