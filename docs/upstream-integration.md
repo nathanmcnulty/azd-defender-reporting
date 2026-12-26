@@ -54,6 +54,8 @@ The wrapper now expects the upstream repo to provide:
 
 For the locked default, `Publish-FunctionAppPackage.ps1` verifies the committed release package and stages it as `released-package.zip`, uploads it to the provisioned Flex deployment container, and invokes the Function App `onedeploy` extension with a short-lived SAS URL. `Validate-Repository.ps1 -ValidateAllUpstreamContracts` separately rebuilds from the bundled source as a compatibility check. Explicit development overrides continue to invoke the upstream build script and validate its manifest and package hash.
 
+For source builds the wrapper runs the upstream builder in a temporary tree. It stages only `host.json`, `profile.ps1`, `requirements.psd1`, `ExportAndGenerate/function.json` and optional `.funcignore` from the Function directory. The builder generates `ExportAndGenerate/run.ps1` and stages Az.Accounts. Prebuilt inputs supply those two artifacts directly. The wrapper checks the ZIP membership before accepting the build. Review any new runtime files here before adopting a changed upstream layout.
+
 If the upstream script or manifest contract is missing, the wrapper fails with a clear contract error instead of guessing at internal repo structure.
 
 ## Automation runbook and template contracts
