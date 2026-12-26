@@ -29,7 +29,7 @@ jobs:
         shell: pwsh
         run: .\scripts\Update-UpstreamLock.ps1 -UpdateLock
       - name: Create compatibility update pull request
-        if: ${{ !cancelled() }}
+        if: ${{ success() && steps.candidate.outcome == 'success' }}
         shell: pwsh
         run: |
           if (-not (git status --porcelain -- contracts/upstream-lock.json contracts/upstream-package.json contracts/released-function-app.json vendor/defender-reporting-source.zip vendor/function-app-package.zip)) { exit 0 }
