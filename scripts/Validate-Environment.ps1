@@ -17,7 +17,15 @@ $repoRoot = Split-Path -Path $scriptRoot -Parent
 . (Join-Path $scriptRoot 'Common-AzurePublish.ps1')
 
 # Persistent defaults depend on a fresh, valid snapshot of the selected environment.
-if ($ApplyDefaults -and $PersistAzdEnv) {
+if ($CommandName -in 'preprovision', 'predeploy') {
+    # Check the same snapshot before persisting any defaults or discovering an identity.
+    . (Join-Path $scriptRoot 'HostedAudience.ps1')
+    $selection = Get-AzdEnvironmentValues -RequireSuccessfulRead
+    $intent = & (Join-Path $scriptRoot 'Get-DeploymentMode.ps1') -SelectedEnvironment $selection -ProvisioningInputs:($CommandName -eq 'preprovision')
+    if ($intent.RequiresHostedSurface -and (Test-ManagedHostedMode -Selection $selection)) {
+        Resolve-ManagedAudience -Selection $selection | Out-Null
+    }
+} elseif ($ApplyDefaults -and $PersistAzdEnv) {
     Get-AzdEnvironmentValues -RequireSuccessfulRead | Out-Null
 }
 
@@ -132,8 +140,9 @@ function Resolve-HostedAuthSecurityGroupSetting {
         return $CurrentValue
     }
 
-    Write-Warning 'Hosted publish defaults to Entra Easy Auth. Enter a group object ID or unique display name to restrict access, or press Enter to allow any authenticated user in the tenant.'
-    $promptValue = Read-Host 'Optional HOSTED_AUTH_SECURITY_GROUP'
+    if ((Get-EnvironmentValue -Name 'HOSTED_AUTH_ALLOW_TENANT_WIDE') -eq 'true') { return $null }
+    Write-Warning 'Managed publication requires a viewer group or explicit HOSTED_AUTH_ALLOW_TENANT_WIDE=true approval.'
+    $promptValue = Read-Host 'HOSTED_AUTH_SECURITY_GROUP'
     if ([string]::IsNullOrWhiteSpace($promptValue)) {
         return $null
     }
@@ -150,6 +159,7 @@ function Resolve-HostedAuthSecurityGroupSetting {
     'DASHBOARD_PACKAGE_MODE',
     'SKIP_HOSTED_AUTH_SETUP',
     'HOSTED_AUTH_SECURITY_GROUP',
+    'HOSTED_AUTH_ALLOW_TENANT_WIDE',
     'HOSTED_AUTH_APP_DISPLAY_NAME',
     'DEFENDER_REPORTING_REPO',
     'DEFENDER_REPORTING_REF',
@@ -208,7 +218,7 @@ Write-Output "  Web kind: $($mode.WebKind)"
 Write-Output "  Requested package mode: $($mode.RequestedPackageMode)"
 Write-Output "  Effective package mode: $($mode.EffectivePackageMode)"
 Write-Output "  Skip hosted auth setup: $resolvedSkipHostedAuthSetup"
-Write-Output "  Hosted auth security group: $(if ([string]::IsNullOrWhiteSpace($hostedAuthSecurityGroup)) { '<not set>' } else { $hostedAuthSecurityGroup })"
+Write-Output "  Hosted auth security group: $(if ([string]::IsNullOrWhiteSpace($hostedAuthSecurityGroup)) { '<not set>' } else { '<selected>' })"
 Write-Output "  Upstream repo: $upstreamRepository"
 Write-Output "  Upstream ref: $upstreamRef"
 Write-Output "  Upstream path override: $(if ([string]::IsNullOrWhiteSpace($upstreamPath)) { '<none>' } else { [System.IO.Path]::GetFullPath($upstreamPath) })"
@@ -219,7 +229,9 @@ Write-Output "  az: $(if ($azPath) { $azPath } else { '<missing>' })"
 
 $shouldWarnAboutHostedAuth = $CommandName -in @('preprovision', 'publish-deployment', 'predeploy', 'postdeploy')
 if ($shouldWarnAboutHostedAuth -and $mode.RequiresHostedSurface -and -not $resolvedSkipHostedAuthSetup -and [string]::IsNullOrWhiteSpace($hostedAuthSecurityGroup)) {
-    Write-Warning 'Hosted publish now defaults to Entra Easy Auth. HOSTED_AUTH_SECURITY_GROUP is not set, so the wrapper will allow any authenticated user in the tenant unless you pass -SecurityGroup or set HOSTED_AUTH_SECURITY_GROUP. Use SKIP_HOSTED_AUTH_SETUP=true / -SkipAuthSetup only when you want to skip wrapper auth management entirely.'
+    if ((Get-EnvironmentValue -Name 'HOSTED_AUTH_ALLOW_TENANT_WIDE') -ne 'true') {
+        Write-Warning 'Before managed publication, specify the approved group or set HOSTED_AUTH_ALLOW_TENANT_WIDE=true with owner approval.'
+    }
 }
 
 Write-Output '  Publish RBAC note: template upload, package upload, and SAS generation use storage data-plane APIs. The signed-in principal or DEPLOYER_PRINCIPAL_ID needs Storage Blob Data Contributor on the wrapper storage account.'
