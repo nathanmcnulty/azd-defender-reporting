@@ -41,10 +41,9 @@ function Assert-AutomationRunbookParameterContract {
         [switch]$BuildOnly
     )
 
-    # v2026.12.13 was qualified offline with its two new defaults enabled.
-    # It is not approved for publication; unknown commits still use the pinned contract.
-    $buildOnlyCandidate = Get-BuildOnlyAutomationCandidate
-    $reviewedCandidate = $UpstreamCommit -ceq $buildOnlyCandidate.Commit
+    # Reviewed candidates remain build-only until their scheduled execution is qualified.
+    $buildOnlyCandidate = Get-BuildOnlyAutomationCandidate -Commit $UpstreamCommit
+    $reviewedCandidate = $null -ne $buildOnlyCandidate
     if ($reviewedCandidate) {
         if ($RunbookSha256 -cne $buildOnlyCandidate.RunbookSha256) {
             throw "Generated runbook does not match the reviewed $($buildOnlyCandidate.Ref) artifact SHA-256."

@@ -3,7 +3,7 @@ BeforeAll {
     $script:runtimeId='/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/synthetic/providers/Microsoft.Automation/automationAccounts/aa/runtimeEnvironments/PowerShell-76-AzAccounts'
     function New-RuntimeReadback {
         $script:runtime=@{id=$script:runtimeId;properties=@{runtime=@{language='PowerShell';version='7.6'};defaultPackages=@{}}}
-        $script:packages=@{value=@(@{id=$script:runtimeId+'/packages/Az.Accounts';name='Az.Accounts';properties=@{version='5.5.0';provisioningState='Succeeded';default=$false;sizeInBytes=9999717}})}
+        $script:packages=@{value=@(@{id=$script:runtimeId+'/packages/Az.Accounts';name='Az.Accounts';properties=@{version='5.5.5';provisioningState='Succeeded';default=$false;sizeInBytes=10331126}})}
     }
 }
 Describe 'Locked Automation runtime and package metadata' {
@@ -11,11 +11,11 @@ Describe 'Locked Automation runtime and package metadata' {
     It 'builds a versioned and hash-bound package request without downloading or authenticating' {
         $contract=Get-AutomationRuntimeContract
         $link=Get-AutomationPackageContentLink
-        $link.uri | Should -BeExactly 'https://www.powershellgallery.com/api/v2/package/Az.Accounts/5.5.0'
-        $link.version | Should -BeExactly '5.5.0'
+        $link.uri | Should -BeExactly 'https://www.powershellgallery.com/api/v2/package/Az.Accounts/5.5.5'
+        $link.version | Should -BeExactly '5.5.5'
         $link.contentHash.algorithm | Should -BeExactly 'sha256'
-        $link.contentHash.value | Should -BeExactly '748a0abc2391b80385f25d41d740dc48d098cd2d6365bd70624fa165a4466044'
-        $contract.Spec.package.sizeBytes | Should -Be 9999717
+        $link.contentHash.value | Should -BeExactly '53a3bef479550d3557c324f4cde9726724a56ed7a367a24ed2ca6630c3a0498f'
+        $contract.Spec.package.sizeBytes | Should -Be 10331126
         $contract.Sha256 | Should -Match '^[a-f0-9]{64}$'
     }
     It 'rejects an unreviewed runtime contract: <_>' -ForEach @('UnknownKey','UnversionedUri','WrongHost','Hash','StringSize','Duplicate','NestedDuplicate','ArrayRoot','ArrayLanguage','ArrayVersion','ArrayName') {
@@ -24,9 +24,9 @@ Describe 'Locked Automation runtime and package metadata' {
         switch($case){
             'UnknownKey'{$spec.extra=$true}
             'UnversionedUri'{$spec.package.uri='https://www.powershellgallery.com/api/v2/package/Az.Accounts'}
-            'WrongHost'{$spec.package.uri='https://example.invalid/Az.Accounts/5.5.0'}
+            'WrongHost'{$spec.package.uri='https://example.invalid/Az.Accounts/5.5.5'}
             'Hash'{$spec.package.sha256='not-a-hash'}
-            'StringSize'{$spec.package.sizeBytes='9999717'}
+            'StringSize'{$spec.package.sizeBytes='10331126'}
             'ArrayLanguage'{$spec.language=@('PowerShell')}
             'ArrayVersion'{$spec.version=@('7.6')}
             'ArrayName'{$spec.package.name=@('Az.Accounts')}
@@ -81,7 +81,7 @@ Describe 'Locked Automation runtime and package metadata' {
             'ConflictingDefault'{$script:packages.value[0].properties.default=$true;$script:packages.value[0].properties.isDefault=$false}
             'ConflictingNative'{$script:packages.value[0].properties.isDefault=$true}
             'MissingSize'{$script:packages.value[0].properties.Remove('sizeInBytes')}
-            'StringSize'{$script:packages.value[0].properties.sizeInBytes='9999717'}
+            'StringSize'{$script:packages.value[0].properties.sizeInBytes='10331126'}
             'WrongSize'{$script:packages.value[0].properties.sizeInBytes=1}
         }
         {Assert-AutomationRuntimeReadback -RuntimeId $script:runtimeId -Runtime $script:runtime -Packages $script:packages} | Should -Throw

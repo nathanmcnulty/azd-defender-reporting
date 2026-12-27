@@ -136,11 +136,11 @@ exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/azd-stub.ps1" "$@"
         if($Uri -match '/runtimeEnvironments/PowerShell-76-AzAccounts/packages/Az.Accounts\?'){
             $global:pub.PackageReads++
             $state=if($global:pub.PackageMode -eq 'CreatedThenSucceeded' -and $global:pub.PackageReads -eq 1){'Created'}elseif($global:pub.PackageMode -eq 'Failed'){'Failed'}else{'Succeeded'}
-            return @{properties=@{provisioningState=$state;version=$(if($global:pub.PackageMode -eq 'WrongVersion'){'5.3.4'}else{'5.5.0'})}}
+            return @{properties=@{provisioningState=$state;version=$(if($global:pub.PackageMode -eq 'WrongVersion'){'5.3.4'}else{'5.5.5'})}}
         }
         if($Uri -match '/runtimeEnvironments/PowerShell-76-AzAccounts/packages\?'){
             $id=([string]$Uri -split '\?')[0] -replace '^https://management.azure.com',''
-            $value=@(@{id=$id+'/Az.Accounts';name='Az.Accounts';properties=@{version='5.5.0';provisioningState='Succeeded';default=$false;sizeInBytes=9999717}})
+            $value=@(@{id=$id+'/Az.Accounts';name='Az.Accounts';properties=@{version='5.5.5';provisioningState='Succeeded';default=$false;sizeInBytes=10331126}})
             if($global:pub.PackageMode -eq 'ExtraPackage'){$value+=@{name='unexpected'}}
             return @{value=$value}
         }
@@ -390,10 +390,10 @@ AfterAll {
         $import=@($global:pub.Requests | Where-Object {$_.Method -eq 'PUT' -and $_.Uri -match '/packages/Az.Accounts\?'})
         $import.Count | Should -Be 1
         $link=($import[0].Body | ConvertFrom-Json).properties.contentLink
-        $link.uri | Should -BeExactly 'https://www.powershellgallery.com/api/v2/package/Az.Accounts/5.5.0'
-        $link.contentHash.value | Should -BeExactly '748a0abc2391b80385f25d41d740dc48d098cd2d6365bd70624fa165a4466044'
+        $link.uri | Should -BeExactly 'https://www.powershellgallery.com/api/v2/package/Az.Accounts/5.5.5'
+        $link.contentHash.value | Should -BeExactly '53a3bef479550d3557c324f4cde9726724a56ed7a367a24ed2ca6630c3a0498f'
         $result.RuntimeContractSha256 | Should -Match '^[a-f0-9]{64}$'
-        $result.AzAccountsVersion | Should -BeExactly '5.5.0'
+        $result.AzAccountsVersion | Should -BeExactly '5.5.5'
     }
     It 'waits past Created and verifies import before publishing the runbook' {
         Mock Start-Sleep {}

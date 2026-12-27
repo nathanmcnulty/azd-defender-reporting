@@ -23,12 +23,12 @@ jobs:
       - name: Install the pinned Bicep compiler
         shell: pwsh
         run: |
-          az bicep install --version v0.42.1
+          az bicep install --version v0.46.1
           if ($LASTEXITCODE -ne 0) { throw 'Pinned Bicep installation failed.' }
           $version = ((az bicep version) -join [Environment]::NewLine).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Bicep version query failed.' }
-          if (-not $version.StartsWith('Bicep CLI version 0.42.1 (', [StringComparison]::Ordinal)) {
-            throw "Expected Bicep 0.42.1, got: $version"
+          if (-not $version.StartsWith('Bicep CLI version 0.46.1 (', [StringComparison]::Ordinal)) {
+            throw "Expected Bicep 0.46.1, got: $version"
           }
           Write-Host $version
       - name: Test bundled release integrity
