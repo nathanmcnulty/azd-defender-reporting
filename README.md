@@ -146,6 +146,12 @@ For publish operations, the signed-in operator needs blob **data-plane** access 
 - `scripts/` - validation, mode normalization, upstream resolution, and publish orchestration
 - `docs/` - wrapper-specific behavior and operating notes
 
+## Upgrade an existing project
+
+Use the reviewed target release to preview and apply a local file upgrade.
+The helper preserves azd environment and ownership state. See
+[standalone upgrades and release notices](docs/solution-upgrades.md).
+
 ## Validation
 
 Run the repo-owned validation entrypoint:

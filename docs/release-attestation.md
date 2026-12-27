@@ -15,3 +15,9 @@ Before relying on this workflow for a v* release tag, an active tag ruleset must
 The workflow fails closed unless GITHUB_REF_PROTECTED is true. That is only a coarse signal that some branch protection or ruleset is configured for the ref; it does not prove the exact update/deletion rules or bypass list. Before the first release, verify the effective tag ruleset and its bypass actors. Recheck it before relying on each release. Do not describe this workflow as proving the original tag-object SHA.
 
 GitHub documents push-event commit semantics in [Events that trigger workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push) and [Webhook events and payloads](https://docs.github.com/en/webhooks/webhook-events-and-payloads#push). Ruleset update and deletion protections are documented under [Available rules for rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets).
+
+## Optional update notice
+
+The source release artifact can also contain an independently attested update
+notice. Follow the [upgrade and notice guide](solution-upgrades.md) to opt in
+through the tag annotation and verify the notice alongside the source archive.
